@@ -1,0 +1,28 @@
+# Build artifacts & CMake outputs
+build/
+out/
+cmake-build-*/
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.idb
+*.tlog
+*.log
+
+# Compiled binaries & local runtime configs (distributed via GitHub Releases)
+release/
+*.exe
+config.ini
+hid_debug.log
+
+# IDE & OS metadata
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+Thumbs.db
+Desktop.ini
