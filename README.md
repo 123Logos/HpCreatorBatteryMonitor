@@ -1,4 +1,4 @@
-# HP Creator 2.4G 鼠标液态玻璃电量监视器 (`HpMouseBatteryGlass`)
+# HP Creator 2.4G 鼠标液态玻璃电量监视器 (`HpMouseBatteryGlass`自用项目)
 
 基于纯原生 **C++20 + Win32 + Direct3D 11 + HLSL + DirectComposition + Direct2D/DirectWrite + 静态 vendored `hidapi`** 打造的超轻量化桌面悬浮胶囊电量小组件，专为 **HP Creator 930 / 935（2.4G 接收器 `VID 0x03F0 / PID 0x544A` 及蓝牙 `PID 0x524A`）** 无线鼠标设计。
 
@@ -40,3 +40,5 @@ call "D:\visuals\VC\Auxiliary\Build\vcvars64.bat"
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ```
+
+## 由Gemini生成。
