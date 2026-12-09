@@ -10,7 +10,7 @@
   - `config.ini`（自动生成）：位置、锁定、穿透、主题、字色、渲染模式、折射/模糊度、全屏隐藏、轮询间隔等持久化配置
   - `hid_debug.log`（**默认关闭、零磁盘写入**）：仅在通过命令行参数 `--debug-hid` 或 `--dump-hid` 启动时生成
 
-## 核心特性（v1.7 WCAG 精准自适应字色 + 极速低延迟版）
+## 核心特性（v1.8 拖动实时动态背景 + WCAG 精准自适应字色）
 
 1. **真实 HP Creator 930/935 HID 协议与智能充电联动**：
    - 参考 `pop-os/mouse-configurator` 协议规范（Signature `0x0CF3`，Report ID `0x01`，电池查询 `kind=5`，电池事件 `kind=6`，固件查询 `kind=0/1`），完整解析 `kind=6` 协议报文。
@@ -21,7 +21,7 @@
    - 支持 USB `WM_DEVICECHANGE` 热插拔自动重连、系统睡眠唤醒（`WM_POWERBROADCAST`）立即刷新、休眠状态记忆上次电量。
 2. **极速低延迟液态玻璃光学 + GPU 自适应字色管线**：
    - **0 延迟队列与单帧直出**：DirectComposition SwapChain 开启 `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT` + `SetMaximumFrameLatency(1)`，`Present(0, 0)` 后立即 `DCompDevice->Commit()`；渲染线程通过 MMCSS `"Window Manager"` + `THREAD_PRIORITY_ABOVE_NORMAL` 极速唤醒。
-   - **动态画面全速跟随、静态 0% GPU**：硬件 DDA 与 `DwmFlush()` 对齐的 Optimus 区域 Diff 双轨无人工低帧上限；拖动胶囊时启用全屏缓存纹理 0 延迟 GPU UV 重投影（松手立即释放回收显存）。
+   - **动态画面全速跟随、拖动永不定格、静态 0% GPU**：硬件 DDA 与 `DwmFlush()` 对齐的 Optimus 区域 Diff 双轨无人工低帧上限；UI 线程通过无锁原子坐标与渲染线程彻底解耦，长按/拖动期间抓屏持续实时运行（背后视频/动图全程流畅播放），同时基于带充足边距的实时动态纹理实现 0 延迟 UV 补绘。
    - **双主题 + 凸透镜放大光学（`1.05x ~ 1.12x`）**：浅色模式 100% 纯净透明（`tintMix = 0`），深色模式极低暗调通透，结合解析 SDF 法线实现非线性折射弯曲与 R/G/B 棱镜色散。
    - **WCAG 线性感知自适应字色（自动 / 黑色 / 白色）**：GPU 仅采样胶囊中心 65% 核心文字区，逐点转线性亮度（$C^{2.2}$）并计算 WCAG 相对亮度 $L_{\text{lin}} = 0.2126 R_{\text{lin}} + 0.7152 G_{\text{lin}} + 0.0722 B_{\text{lin}}$，通过双缓冲 Ping-Pong Staging 以 `55ms` 极速非阻塞 `DO_NOT_WAIT` 回读，结合 WCAG 滞回区间（`>0.23` 切黑字、`<0.14` 切白字）与 1px 反色微光晕，中灰/明暗交界清晰锐利。
    - **GPU 离屏缓存 UI**：Direct2D 文字与图标缓存为离屏 GPU 纹理，拖动与视频播放期间 **0 次 CPU D2D 重绘**。

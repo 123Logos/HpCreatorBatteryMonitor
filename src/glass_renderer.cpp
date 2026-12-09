@@ -80,6 +80,15 @@ LiquidGlassRenderer::~LiquidGlassRenderer() {
 
 bool LiquidGlassRenderer::Initialize(HWND hwnd, const app::Config& initialCfg, UINT initialDpi) {
     hwnd_ = hwnd;
+    RECT initRc{};
+    GetWindowRect(hwnd_, &initRc);
+    liveLeft_.store(initRc.left, std::memory_order_relaxed);
+    liveTop_.store(initRc.top, std::memory_order_relaxed);
+    liveRight_.store(initRc.right, std::memory_order_relaxed);
+    liveBottom_.store(initRc.bottom, std::memory_order_relaxed);
+    liveDragging_.store(false, std::memory_order_relaxed);
+    geomSeq_.store(1, std::memory_order_release);
+
     {
         std::lock_guard<std::mutex> lock(stateMutex_);
         state_.cfg            = initialCfg;
@@ -89,7 +98,7 @@ bool LiquidGlassRenderer::Initialize(HWND hwnd, const app::Config& initialCfg, U
         state_.dirtyUiContent = true;
         state_.dirtyGeom      = true;
         state_.dirtyConfig    = true;
-        GetWindowRect(hwnd_, &state_.windowRect);
+        state_.windowRect     = initRc;
     }
 
     if (!CreateRenderDevice()) return false;
@@ -113,7 +122,6 @@ void LiquidGlassRenderer::Shutdown() {
     }
     ReleaseDuplication();
     ReleaseReusableDib();
-    ReleaseDragBackdropCache();
 
     if (frameLatencyWaitable_) {
         CloseHandle(frameLatencyWaitable_);
@@ -206,20 +214,47 @@ void LiquidGlassRenderer::UpdateBattery(const hp::BatteryStatus& status) {
     if (changed && wakeEvent_) SetEvent(wakeEvent_);
 }
 
+RECT LiquidGlassRenderer::ReadLiveWindowRect() const {
+    RECT rc{};
+    rc.left   = liveLeft_.load(std::memory_order_acquire);
+    rc.top    = liveTop_.load(std::memory_order_acquire);
+    rc.right  = liveRight_.load(std::memory_order_acquire);
+    rc.bottom = liveBottom_.load(std::memory_order_acquire);
+    return rc;
+}
+
 void LiquidGlassRenderer::UpdateWindowGeometry(const RECT& screenRect, UINT dpi,
                                                bool isDragging, float expandProgress) {
+    const LONG  oldW = liveRight_.load(std::memory_order_relaxed) - liveLeft_.load(std::memory_order_relaxed);
+    const LONG  oldH = liveBottom_.load(std::memory_order_relaxed) - liveTop_.load(std::memory_order_relaxed);
+    const LONG  newW = screenRect.right - screenRect.left;
+    const LONG  newH = screenRect.bottom - screenRect.top;
+    const bool  wasDragging = liveDragging_.load(std::memory_order_relaxed);
+
+    // Lock-free atomic coordinate publish: UI thread WM_MOUSEMOVE NEVER stalls on stateMutex_!
+    liveLeft_.store(screenRect.left, std::memory_order_relaxed);
+    liveTop_.store(screenRect.top, std::memory_order_relaxed);
+    liveRight_.store(screenRect.right, std::memory_order_relaxed);
+    liveBottom_.store(screenRect.bottom, std::memory_order_relaxed);
+    liveDragging_.store(isDragging, std::memory_order_relaxed);
+    geomSeq_.fetch_add(1, std::memory_order_release);
+
+    // Pure translation drag (same size, already dragging) -> zero mutex lock, instant wake!
+    if (isDragging && wasDragging && oldW == newW && oldH == newH) {
+        if (wakeEvent_) SetEvent(wakeEvent_);
+        return;
+    }
+
     {
         std::lock_guard<std::mutex> lock(stateMutex_);
-        const LONG oldW = state_.windowRect.right - state_.windowRect.left;
-        const LONG oldH = state_.windowRect.bottom - state_.windowRect.top;
-        const LONG newW = screenRect.right - screenRect.left;
-        const LONG newH = screenRect.bottom - screenRect.top;
-        const UINT newDpi = dpi ? dpi : state_.dpi;
+        const LONG  sOldW  = state_.windowRect.right - state_.windowRect.left;
+        const LONG  sOldH  = state_.windowRect.bottom - state_.windowRect.top;
+        const UINT  newDpi = dpi ? dpi : state_.dpi;
         const float newExp = std::clamp(expandProgress, 0.0f, 1.0f);
 
         // CRITICAL CPU OPTIMIZATION: During pure translation drag (same size, same DPI, same expandProgress),
         // DO NOT mark dirtyUiContent! D2D UI stays cached on NVIDIA VRAM -> 0 CPU D2D redraws!
-        if (oldW != newW || oldH != newH || state_.dpi != newDpi ||
+        if (sOldW != newW || sOldH != newH || state_.dpi != newDpi ||
             std::fabs(state_.expandProgress - newExp) > 1e-4f) {
             state_.dirtyUiContent = true;
         }
@@ -669,8 +704,9 @@ bool LiquidGlassRenderer::EnsureCaptureTextures(UINT capW, UINT capH) {
     if (!createTex(capW, capH, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET,
                    blurFullTex_, blurFullSrv_, &blurFullRtv_)) return false;
 
-    capW_ = capW;
-    capH_ = capH;
+    capW_        = capW;
+    capH_        = capH;
+    bgBlurReady_ = false;
     return true;
 }
 
@@ -880,163 +916,6 @@ int LiquidGlassRenderer::CaptureRegionalDiff(const RECT& capRect, UINT capW, UIN
 
     renderCtx_->UpdateSubresource(bgTex_.Get(), 0, nullptr, dibBits_, capW * 4, 0);
     return 1;
-}
-
-void LiquidGlassRenderer::ReleaseDragBackdropCache() {
-    dragBlurSrv_.Reset();
-    dragBlurRtv_.Reset();
-    dragBlurTex_.Reset();
-    dragBgSrv_.Reset();
-    dragBgTex_.Reset();
-    dragCacheValid_ = false;
-    dragCacheMon_   = nullptr;
-    dragCacheRect_  = {};
-    dragCacheW_     = 0;
-    dragCacheH_     = 0;
-}
-
-bool LiquidGlassRenderer::EnsureDragBackdropCache(HMONITOR hMon, const RECT& monBounds, float blurStrength) {
-    const UINT w = static_cast<UINT>(std::max<LONG>(16, monBounds.right - monBounds.left));
-    const UINT h = static_cast<UINT>(std::max<LONG>(16, monBounds.bottom - monBounds.top));
-    if (dragCacheValid_ && dragCacheMon_ == hMon && dragCacheW_ == w && dragCacheH_ == h &&
-        RectsEqual(dragCacheRect_, monBounds)) {
-        return true;
-    }
-
-    ReleaseDragBackdropCache();
-
-    // Capture full monitor once at drag start (WDA_EXCLUDEFROMCAPTURE hides our pill automatically!)
-    HDC screenDc = GetDC(nullptr);
-    if (!screenDc) return false;
-    HDC memDc = CreateCompatibleDC(screenDc);
-    if (!memDc) {
-        ReleaseDC(nullptr, screenDc);
-        return false;
-    }
-
-    BITMAPINFO bmi{};
-    bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth       = static_cast<LONG>(w);
-    bmi.bmiHeader.biHeight      = -static_cast<LONG>(h);
-    bmi.bmiHeader.biPlanes      = 1;
-    bmi.bmiHeader.biBitCount    = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
-
-    void*   bits = nullptr;
-    HBITMAP bmp  = CreateDIBSection(memDc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
-    if (!bmp || !bits) {
-        DeleteDC(memDc);
-        ReleaseDC(nullptr, screenDc);
-        return false;
-    }
-
-    HGDIOBJ oldObj = SelectObject(memDc, bmp);
-    BOOL    ok     = BitBlt(memDc, 0, 0, static_cast<int>(w), static_cast<int>(h),
-                            screenDc, monBounds.left, monBounds.top, SRCCOPY);
-    ReleaseDC(nullptr, screenDc);
-
-    if (!ok) {
-        SelectObject(memDc, oldObj);
-        DeleteObject(bmp);
-        DeleteDC(memDc);
-        return false;
-    }
-
-    auto createTex = [&](UINT tw, UINT th, UINT bindFlags, const D3D11_SUBRESOURCE_DATA* initData,
-                         ComPtr<ID3D11Texture2D>& tex, ComPtr<ID3D11ShaderResourceView>& srv,
-                         ComPtr<ID3D11RenderTargetView>* rtv) -> bool {
-        D3D11_TEXTURE2D_DESC td{};
-        td.Width      = tw;
-        td.Height     = th;
-        td.MipLevels  = 1;
-        td.ArraySize  = 1;
-        td.Format     = DXGI_FORMAT_B8G8R8A8_UNORM;
-        td.SampleDesc = {1, 0};
-        td.Usage      = D3D11_USAGE_DEFAULT;
-        td.BindFlags  = bindFlags;
-        if (FAILED(renderDevice_->CreateTexture2D(&td, initData, &tex))) return false;
-        if (FAILED(renderDevice_->CreateShaderResourceView(tex.Get(), nullptr, &srv))) return false;
-        if (rtv) {
-            if (FAILED(renderDevice_->CreateRenderTargetView(tex.Get(), nullptr, rtv->GetAddressOf())))
-                return false;
-        }
-        return true;
-    };
-
-    D3D11_SUBRESOURCE_DATA initData{};
-    initData.pSysMem     = bits;
-    initData.SysMemPitch = w * 4;
-
-    bool created = createTex(w, h, D3D11_BIND_SHADER_RESOURCE, &initData, dragBgTex_, dragBgSrv_, nullptr);
-
-    // Free temporary system-RAM DIB immediately (zero resident CPU RAM!)
-    SelectObject(memDc, oldObj);
-    DeleteObject(bmp);
-    DeleteDC(memDc);
-
-    if (!created) {
-        ReleaseDragBackdropCache();
-        return false;
-    }
-
-    // Pre-blur the drag monitor texture ONCE on NVIDIA GPU so every subsequent mouse-move is a single 0.05ms shader pass!
-    const UINT halfW = std::max<UINT>(8, w / 2);
-    const UINT halfH = std::max<UINT>(8, h / 2);
-    ComPtr<ID3D11Texture2D>          tempHalfTex;
-    ComPtr<ID3D11ShaderResourceView> tempHalfSrv;
-    ComPtr<ID3D11RenderTargetView>   tempHalfRtv;
-    if (!createTex(halfW, halfH, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, nullptr,
-                   tempHalfTex, tempHalfSrv, &tempHalfRtv) ||
-        !createTex(w, h, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, nullptr,
-                   dragBlurTex_, dragBlurSrv_, &dragBlurRtv_)) {
-        ReleaseDragBackdropCache();
-        return false;
-    }
-
-    renderCtx_->IASetInputLayout(nullptr);
-    renderCtx_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    renderCtx_->VSSetShader(vsFullscreen_.Get(), nullptr, 0);
-    ID3D11SamplerState* samps[] = {linearClampSampler_.Get()};
-    renderCtx_->PSSetSamplers(0, 1, samps);
-    ID3D11Buffer* cbs[] = {cbBlur_.Get()};
-    renderCtx_->PSSetConstantBuffers(0, 1, cbs);
-
-    // Downsample
-    {
-        BlurConstants bc{1.0f / static_cast<float>(w), 1.0f / static_cast<float>(h), 0.68f * blurStrength, 0.0f};
-        renderCtx_->UpdateSubresource(cbBlur_.Get(), 0, nullptr, &bc, 0, 0);
-        D3D11_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(halfW), static_cast<float>(halfH), 0.0f, 1.0f};
-        renderCtx_->RSSetViewports(1, &vp);
-        ID3D11RenderTargetView* rtvs[] = {tempHalfRtv.Get()};
-        renderCtx_->OMSetRenderTargets(1, rtvs, nullptr);
-        ID3D11ShaderResourceView* srvs[] = {dragBgSrv_.Get()};
-        renderCtx_->PSSetShaderResources(0, 1, srvs);
-        renderCtx_->PSSetShader(psKawaseDown_.Get(), nullptr, 0);
-        renderCtx_->Draw(3, 0);
-    }
-    // Upsample
-    {
-        BlurConstants bc{1.0f / static_cast<float>(halfW), 1.0f / static_cast<float>(halfH), 1.05f * blurStrength, 0.0f};
-        renderCtx_->UpdateSubresource(cbBlur_.Get(), 0, nullptr, &bc, 0, 0);
-        D3D11_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h), 0.0f, 1.0f};
-        renderCtx_->RSSetViewports(1, &vp);
-        ID3D11RenderTargetView* rtvs[] = {dragBlurRtv_.Get()};
-        renderCtx_->OMSetRenderTargets(1, rtvs, nullptr);
-        ID3D11ShaderResourceView* srvs[] = {tempHalfSrv.Get()};
-        renderCtx_->PSSetShaderResources(0, 1, srvs);
-        renderCtx_->PSSetShader(psKawaseUp_.Get(), nullptr, 0);
-        renderCtx_->Draw(3, 0);
-    }
-    ID3D11ShaderResourceView* nullSrvs[2] = {nullptr, nullptr};
-    renderCtx_->PSSetShaderResources(0, 2, nullSrvs);
-    renderCtx_->OMSetRenderTargets(0, nullptr, nullptr);
-
-    dragCacheValid_ = true;
-    dragCacheMon_   = hMon;
-    dragCacheRect_  = monBounds;
-    dragCacheW_     = w;
-    dragCacheH_     = h;
-    return true;
 }
 
 int LiquidGlassRenderer::CopyDesktopRegionFastInLock(ID3D11Texture2D* desktopTex,
@@ -1588,13 +1467,14 @@ void LiquidGlassRenderer::RenderFrameGpu(const SharedState& s, bool hasBackdrop,
 }
 
 void LiquidGlassRenderer::WorkerLoop() {
-    // Boost render thread via MMCSS "Window Manager" (+ ABOVE_NORMAL fallback) for instant wakeup!
+    // Boost render thread via MMCSS "Window Manager" (+ ABOVE_NORMAL) for instant wakeup!
     DWORD  mmTaskIdx = 0;
     HANDLE mmHandle  = AvSetMmThreadCharacteristicsW(L"Window Manager", &mmTaskIdx);
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 
     bool      trimmedAfterStartup = false;
     ULONGLONG lastMotionTick      = GetTickCount64();
+    uint64_t  lastRenderedGeomSeq = 0;
 
     auto trimIdleMemory = [&]() {
         ComPtr<IDXGIDevice3> dxgi3;
@@ -1609,6 +1489,28 @@ void LiquidGlassRenderer::WorkerLoop() {
         }
         SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
         trimmedAfterStartup = true;
+    };
+
+    auto computeCapRect = [](const RECT& winRc, const RECT& monBounds, int padPx,
+                             UINT& outW, UINT& outH) -> RECT {
+        RECT r{};
+        r.left   = std::max(monBounds.left,   winRc.left   - padPx);
+        r.top    = std::max(monBounds.top,    winRc.top    - padPx);
+        r.right  = std::min(monBounds.right,  winRc.right  + padPx);
+        r.bottom = std::min(monBounds.bottom, winRc.bottom + padPx);
+        outW     = static_cast<UINT>(std::max<LONG>(16, r.right - r.left));
+        outH     = static_cast<UINT>(std::max<LONG>(16, r.bottom - r.top));
+        return r;
+    };
+
+    auto canReprojectLiveBg = [&](const RECT& winRc, const RECT& monBounds, int minMarginPx) -> bool {
+        if (!hasBackdrop_ || !bgBlurReady_ || !bgSrv_ || !blurFullSrv_) return false;
+        const LONG needL = std::max(monBounds.left,   winRc.left   - minMarginPx);
+        const LONG needT = std::max(monBounds.top,    winRc.top    - minMarginPx);
+        const LONG needR = std::min(monBounds.right,  winRc.right  + minMarginPx);
+        const LONG needB = std::min(monBounds.bottom, winRc.bottom + minMarginPx);
+        return lastBgTexRect_.left <= needL && lastBgTexRect_.top <= needT &&
+               lastBgTexRect_.right >= needR && lastBgTexRect_.bottom >= needB;
     };
 
     while (running_.load()) {
@@ -1632,39 +1534,49 @@ void LiquidGlassRenderer::WorkerLoop() {
             lastLumaSampleTick_ = 0;
         }
 
+        // Read lock-free atomic live window rect & drag state (always up-to-date!)
+        const uint64_t curGeomSeq = geomSeq_.load(std::memory_order_acquire);
+        const RECT     curWinRect = ReadLiveWindowRect();
+        const bool     isDragging = liveDragging_.load(std::memory_order_acquire);
+        const bool     geomMoved  = (curGeomSeq != lastRenderedGeomSeq) || s.dirtyGeom;
+        s.windowRect = curWinRect;
+        s.isDragging = isDragging;
+
         if (s.displayChanged) {
             ReleaseDuplication();
-            ReleaseDragBackdropCache();
             ddaUnsupportedOnMonitor_ = false;
             lastDdaRetryTick_        = 0;
+            hasBackdrop_             = false;
+            bgBlurReady_             = false;
         }
 
         // Hidden (fullscreen game) -> release capture resources and sleep (0% CPU, 0% GPU)
         if (!s.visible) {
             ReleaseDuplication();
             ReleaseReusableDib();
-            ReleaseDragBackdropCache();
+            hasBackdrop_ = false;
+            bgBlurReady_ = false;
             WaitForSingleObject(wakeEvent_, INFINITE);
             continue;
         }
 
-        const UINT winW = static_cast<UINT>(std::max<LONG>(16, s.windowRect.right - s.windowRect.left));
-        const UINT winH = static_cast<UINT>(std::max<LONG>(16, s.windowRect.bottom - s.windowRect.top));
+        const UINT winW = static_cast<UINT>(std::max<LONG>(16, curWinRect.right - curWinRect.left));
+        const UINT winH = static_cast<UINT>(std::max<LONG>(16, curWinRect.bottom - curWinRect.top));
         if (winW != swapW_ || winH != swapH_ || s.dpi != swapDpi_) {
             CreateSwapChainAndDComp(winW, winH, s.dpi);
             s.dirtyConfig = true;
-            s.dirtyGeom   = true;
         }
 
         // Minimal Frost power-saving mode: render ONLY on state changes, zero capture!
         if (s.cfg.renderMode == app::RenderMode::MinimalFrost) {
             ReleaseDuplication();
             ReleaseReusableDib();
-            ReleaseDragBackdropCache();
             hasBackdrop_    = false;
+            bgBlurReady_    = false;
             lumaPendingIdx_ = -1;
-            if (!uiCacheValid_ || s.dirtyGeom || s.dirtyConfig) {
+            if (!uiCacheValid_ || geomMoved || s.dirtyConfig) {
                 RenderFrameGpu(s, false, winW, winH, 0.0f, 0.0f, false);
+                lastRenderedGeomSeq = curGeomSeq;
                 trimIdleMemory();
             }
             WaitForSingleObject(wakeEvent_, INFINITE);
@@ -1672,10 +1584,12 @@ void LiquidGlassRenderer::WorkerLoop() {
         }
 
         // ---- Liquid Glass Mode ----
-        const float dpiScale = static_cast<float>(s.dpi) / 96.0f;
-        const int   padPx    = std::max(20, static_cast<int>(std::lround(26.0f * dpiScale)));
+        const float dpiScale  = static_cast<float>(s.dpi) / 96.0f;
+        const int   basePadPx = std::max(20, static_cast<int>(std::lround(26.0f * dpiScale)));
+        // Generous capture margin while dragging so rapid moves between live frames never clip out-of-bounds!
+        const int   capPadPx  = isDragging ? std::max(88, static_cast<int>(std::lround(112.0f * dpiScale))) : basePadPx;
 
-        HMONITOR   hMon     = MonitorFromRect(&s.windowRect, MONITOR_DEFAULTTONEAREST);
+        HMONITOR   hMon     = MonitorFromRect(&curWinRect, MONITOR_DEFAULTTONEAREST);
         const bool ddaReady = EnsureDuplicationForMonitor(hMon);
 
         RECT monBounds = outputDesktopCoords_;
@@ -1688,82 +1602,86 @@ void LiquidGlassRenderer::WorkerLoop() {
             }
         }
 
-        RECT capRect{};
-        capRect.left   = std::max(monBounds.left, s.windowRect.left - padPx);
-        capRect.top    = std::max(monBounds.top, s.windowRect.top - padPx);
-        capRect.right  = std::min(monBounds.right, s.windowRect.right + padPx);
-        capRect.bottom = std::min(monBounds.bottom, s.windowRect.bottom + padPx);
-
-        const UINT  capW    = static_cast<UINT>(std::max<LONG>(16, capRect.right - capRect.left));
-        const UINT  capH    = static_cast<UINT>(std::max<LONG>(16, capRect.bottom - capRect.top));
-        const float capOffX = static_cast<float>(s.windowRect.left - capRect.left);
-        const float capOffY = static_cast<float>(s.windowRect.top - capRect.top);
+        UINT       capW    = 16;
+        UINT       capH    = 16;
+        const RECT capRect = computeCapRect(curWinRect, monBounds, capPadPx, capW, capH);
 
         // Harvest any pending non-blocking 1x1 GPU luminance readback (0ms GPU stall!)
         const bool lumaFlipped = TryHarvestGpuLumaSample(s);
 
         // =====================================================================
-        // ZERO-LAG DRAG PATH: Cached full-monitor GPU backdrop + instant UV shift!
-        // ZERO Sleep, ZERO BitBlt per move, ZERO Kawase blur, ZERO D2D redraw!
+        // STEP 1 (DECOUPLED): Instant 0-lag UV re-projection when coordinates moved!
+        // Uses the ALREADY-LIVE dynamic bgTex_/blurFullTex_ WITHOUT pausing capture!
         // =====================================================================
-        if (s.isDragging) {
-            if (EnsureDragBackdropCache(hMon, monBounds, s.cfg.blurStrength)) {
-                hasBackdrop_ = true;
-                const float dOffX = static_cast<float>(s.windowRect.left - dragCacheRect_.left);
-                const float dOffY = static_cast<float>(s.windowRect.top - dragCacheRect_.top);
-                RenderFrameGpu(s, true, dragCacheW_, dragCacheH_, dOffX, dOffY,
-                               /*allowLumaSample=*/true,
-                               dragBgSrv_.Get(), dragBlurSrv_.Get(), /*skipBlurPasses=*/true);
-            } else {
-                if (CaptureRegionalDiff(capRect, capW, capH, true, /*skipDiffCopy=*/true) >= 0) {
-                    hasBackdrop_ = true;
-                }
-                RenderFrameGpu(s, hasBackdrop_, capW, capH, capOffX, capOffY, /*allowLumaSample=*/true);
+        const bool canReproj = canReprojectLiveBg(curWinRect, monBounds, basePadPx);
+        if (geomMoved && canReproj && !s.dirtyConfig && uiCacheValid_ && !lumaFlipped) {
+            const float rOffX = static_cast<float>(curWinRect.left - lastBgTexRect_.left);
+            const float rOffY = static_cast<float>(curWinRect.top  - lastBgTexRect_.top);
+            RenderFrameGpu(s, true, lastBgTexW_, lastBgTexH_, rOffX, rOffY,
+                           /*allowLumaSample=*/true, nullptr, nullptr, /*skipBlurPasses=*/true);
+            lastRenderedGeomSeq = curGeomSeq;
+            lastMotionTick      = GetTickCount64();
+
+            // On Path B, if a fresh live video capture happened < 14ms ago, wake instantly on next move
+            // while still guaranteeing ~65Hz live video refresh when >= 14ms elapses!
+            if (!ddaReady && (GetTickCount64() - lastLiveCaptureTick_) < 14ULL) {
+                WaitForSingleObject(wakeEvent_, 4);
+                continue;
             }
-            lastMotionTick = GetTickCount64();
-            // Instant wakeup (<0.05ms) on next WM_MOUSEMOVE; zero busy-spin if mouse pauses mid-drag!
-            WaitForSingleObject(wakeEvent_, 16);
-            continue;
-        }
-
-        // Just finished dragging -> immediately free drag VRAM cache & reclaim working set (< 5MB RAM!)
-        if (dragCacheValid_) {
-            ReleaseDragBackdropCache();
-            s.dirtyGeom         = true;
-            trimmedAfterStartup = false;
-        }
-
-        // Initial T=0 backdrop or immediate UI/config/expand/auto-ink redraw
-        if (!uiCacheValid_ || s.dirtyConfig || s.dirtyGeom || lumaFlipped) {
-            if (s.dirtyGeom || !hasBackdrop_) {
-                if (CaptureRegionalDiff(capRect, capW, capH, !hasBackdrop_, /*skipDiffCopy=*/false) >= 0) {
-                    hasBackdrop_ = true;
+        } else if (!uiCacheValid_ || s.dirtyConfig || lumaFlipped || (geomMoved && !canReproj)) {
+            // Need fresh backdrop (T=0, or dragged beyond cached margin) or UI/config/auto-ink rebuild
+            bool needFreshBg = !hasBackdrop_ || (geomMoved && !canReproj);
+            if (needFreshBg) {
+                if (CaptureRegionalDiff(capRect, capW, capH, true, /*skipDiffCopy=*/false) >= 0) {
+                    hasBackdrop_         = true;
+                    lastBgTexRect_       = capRect;
+                    lastBgTexW_          = capW;
+                    lastBgTexH_          = capH;
+                    bgBlurReady_         = false;
+                    lastLiveCaptureTick_ = GetTickCount64();
                 }
             }
-            const bool allowSample = s.dirtyGeom || s.dirtyConfig || !autoInkInitialized_;
-            RenderFrameGpu(s, hasBackdrop_, capW, capH, capOffX, capOffY, allowSample);
-            if (!trimmedAfterStartup) {
+            const bool  useExistingBlur = bgBlurReady_ && !s.dirtyConfig && canReprojectLiveBg(curWinRect, monBounds, basePadPx);
+            const UINT  renderCapW      = hasBackdrop_ ? lastBgTexW_ : capW;
+            const UINT  renderCapH      = hasBackdrop_ ? lastBgTexH_ : capH;
+            const float renderOffX      = hasBackdrop_ ? static_cast<float>(curWinRect.left - lastBgTexRect_.left) : 0.0f;
+            const float renderOffY      = hasBackdrop_ ? static_cast<float>(curWinRect.top  - lastBgTexRect_.top)  : 0.0f;
+            const bool  allowSample     = geomMoved || s.dirtyConfig || !autoInkInitialized_;
+
+            RenderFrameGpu(s, hasBackdrop_, renderCapW, renderCapH, renderOffX, renderOffY,
+                           allowSample, nullptr, nullptr, /*skipBlurPasses=*/useExistingBlur);
+            if (hasBackdrop_ && !useExistingBlur) {
+                bgBlurReady_ = true;
+            }
+            lastRenderedGeomSeq = curGeomSeq;
+            if (!trimmedAfterStartup && !isDragging) {
                 trimIdleMemory();
             }
-            if (lumaFlipped && !ddaReady) {
+            if (lumaFlipped && !ddaReady && !isDragging) {
                 WaitForSingleObject(wakeEvent_, 32);
                 continue;
             }
         }
 
         // =====================================================================
-        // PATH A: Hardware DXGI Desktop Duplication (Zero-Throttle Full Speed!)
+        // STEP 2A: Hardware DXGI Desktop Duplication (ALWAYS LIVE, EVEN DURING DRAG!)
         // =====================================================================
         if (ddaReady && duplication_) {
-            EnsureCaptureTextures(capW, capH);
+            // Always size textures for the live latest window rect BEFORE acquiring the frame lock!
+            const RECT liveRcPre = ReadLiveWindowRect();
+            UINT       preW      = 16;
+            UINT       preH      = 16;
+            computeCapRect(liveRcPre, monBounds, capPadPx, preW, preH);
+            EnsureCaptureTextures(preW, preH);
 
             DXGI_OUTDUPL_FRAME_INFO frameInfo{};
             ComPtr<IDXGIResource>   desktopRes;
-            const UINT              acqTimeout = (lumaPendingIdx_ >= 0) ? 16U : 250U;
-            HRESULT hr = duplication_->AcquireNextFrame(acqTimeout, &frameInfo, &desktopRes);
+            // Short 4ms timeout while dragging so coordinate updates are NEVER starved!
+            const UINT acqTimeout = isDragging ? 4U : ((lumaPendingIdx_ >= 0) ? 16U : 250U);
+            HRESULT    hr         = duplication_->AcquireNextFrame(acqTimeout, &frameInfo, &desktopRes);
 
             if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
-                if (!trimmedAfterStartup) {
+                if (!trimmedAfterStartup && !isDragging) {
                     trimIdleMemory();
                 }
                 continue;
@@ -1775,15 +1693,21 @@ void LiquidGlassRenderer::WorkerLoop() {
             }
 
             if (FAILED(hr)) {
-                WaitForSingleObject(wakeEvent_, 100);
+                WaitForSingleObject(wakeEvent_, isDragging ? 8 : 100);
                 continue;
             }
 
+            // Re-read real-time latest atomic window rect right before copying!
+            const RECT liveRcCopy = ReadLiveWindowRect();
+            UINT       liveCapW   = 16;
+            UINT       liveCapH   = 16;
+            const RECT liveCapRc  = computeCapRect(liveRcCopy, monBounds, capPadPx, liveCapW, liveCapH);
+
             RECT capInOutput{
-                capRect.left   - outputDesktopCoords_.left,
-                capRect.top    - outputDesktopCoords_.top,
-                capRect.right  - outputDesktopCoords_.left,
-                capRect.bottom - outputDesktopCoords_.top
+                liveCapRc.left   - outputDesktopCoords_.left,
+                liveCapRc.top    - outputDesktopCoords_.top,
+                liveCapRc.right  - outputDesktopCoords_.left,
+                liveCapRc.bottom - outputDesktopCoords_.top
             };
 
             bool intersectsPill = !hasBackdrop_;
@@ -1831,12 +1755,12 @@ void LiquidGlassRenderer::WorkerLoop() {
 
             // ONLY perform GPU CopySubresourceRegion while holding the DDA frame lock!
             int  copyKind = 0;
-            UINT copyW    = capW;
-            UINT copyH    = capH;
-            if (intersectsPill && desktopRes) {
+            UINT copyW    = liveCapW;
+            UINT copyH    = liveCapH;
+            if (intersectsPill && desktopRes && capW_ == liveCapW && capH_ == liveCapH) {
                 ComPtr<ID3D11Texture2D> desktopTex;
                 if (SUCCEEDED(desktopRes.As(&desktopTex))) {
-                    copyKind = CopyDesktopRegionFastInLock(desktopTex.Get(), capInOutput, capW, capH, copyW, copyH);
+                    copyKind = CopyDesktopRegionFastInLock(desktopTex.Get(), capInOutput, liveCapW, liveCapH, copyW, copyH);
                 }
             }
 
@@ -1850,7 +1774,12 @@ void LiquidGlassRenderer::WorkerLoop() {
             }
 
             if (copied) {
-                hasBackdrop_ = true;
+                hasBackdrop_         = true;
+                lastBgTexRect_       = liveCapRc;
+                lastBgTexW_          = liveCapW;
+                lastBgTexH_          = liveCapH;
+                lastLiveCaptureTick_ = GetTickCount64();
+
                 SharedState latest;
                 {
                     std::lock_guard<std::mutex> lock(stateMutex_);
@@ -1859,29 +1788,48 @@ void LiquidGlassRenderer::WorkerLoop() {
                     state_.dirtyUiContent = false;
                     state_.dirtyConfig    = false;
                 }
+                const uint64_t postSeq = geomSeq_.load(std::memory_order_acquire);
+                const RECT     postRc  = ReadLiveWindowRect();
+                latest.windowRect      = postRc;
+                latest.isDragging      = liveDragging_.load(std::memory_order_acquire);
+
                 if (latest.visible && latest.cfg.renderMode == app::RenderMode::LiquidGlass) {
-                    RenderFrameGpu(latest, true, capW, capH, capOffX, capOffY, /*allowLumaSample=*/true);
+                    const float pOffX = static_cast<float>(postRc.left - liveCapRc.left);
+                    const float pOffY = static_cast<float>(postRc.top  - liveCapRc.top);
+                    RenderFrameGpu(latest, true, liveCapW, liveCapH, pOffX, pOffY, /*allowLumaSample=*/true);
+                    bgBlurReady_        = true;
+                    lastRenderedGeomSeq = postSeq;
                 }
             }
-            // Zero artificial Sleep: immediately loop back to AcquireNextFrame (DWM-paced!)
             continue;
         }
 
         // =====================================================================
-        // PATH B: Full-Refresh DWM-Aligned Regional Diff (Optimus DDA Fallback)
-        // Active motion: DwmFlush()-locked native refresh rate (zero 66ms lag!)
-        // Static desktop: skips GPU completely (0% GPU!) with crisp 45ms wake!
+        // STEP 2B: Live Regional Diff Watch (Optimus DDA Fallback — ALWAYS LIVE!)
+        // Runs BOTH when stationary AND while holding/dragging over video/GIFs!
         // =====================================================================
-        if (lumaPendingIdx_ >= 0) {
+        if (lumaPendingIdx_ >= 0 && !isDragging) {
             WaitForSingleObject(wakeEvent_, 10);
             continue;
         }
 
-        int             diffRes = CaptureRegionalDiff(capRect, capW, capH, !hasBackdrop_, /*skipDiffCopy=*/false);
+        // Always capture around the real-time atomic window rect!
+        const RECT liveRcB  = ReadLiveWindowRect();
+        UINT       liveCapW = 16;
+        UINT       liveCapH = 16;
+        const RECT liveCapB = computeCapRect(liveRcB, monBounds, capPadPx, liveCapW, liveCapH);
+
+        int             diffRes = CaptureRegionalDiff(liveCapB, liveCapW, liveCapH, !hasBackdrop_, /*skipDiffCopy=*/false);
         const ULONGLONG now     = GetTickCount64();
+        if (diffRes >= 0) {
+            lastLiveCaptureTick_ = now;
+        }
 
         if (diffRes == 1) {
             hasBackdrop_   = true;
+            lastBgTexRect_ = liveCapB;
+            lastBgTexW_    = liveCapW;
+            lastBgTexH_    = liveCapH;
             lastMotionTick = now;
 
             SharedState latest;
@@ -1892,17 +1840,32 @@ void LiquidGlassRenderer::WorkerLoop() {
                 state_.dirtyUiContent = false;
                 state_.dirtyConfig    = false;
             }
+            const uint64_t postSeq = geomSeq_.load(std::memory_order_acquire);
+            const RECT     postRc  = ReadLiveWindowRect();
+            latest.windowRect      = postRc;
+            latest.isDragging      = liveDragging_.load(std::memory_order_acquire);
+
             if (latest.visible && latest.cfg.renderMode == app::RenderMode::LiquidGlass) {
-                RenderFrameGpu(latest, true, capW, capH, capOffX, capOffY, /*allowLumaSample=*/true);
+                const float pOffX = static_cast<float>(postRc.left - liveCapB.left);
+                const float pOffY = static_cast<float>(postRc.top  - liveCapB.top);
+                RenderFrameGpu(latest, true, liveCapW, liveCapH, pOffX, pOffY, /*allowLumaSample=*/true);
+                bgBlurReady_        = true;
+                lastRenderedGeomSeq = postSeq;
             }
-            // Sync directly to DWM's very next composition frame (zero artificial FPS cap, zero beat lag!)
-            if (FAILED(DwmFlush())) {
-                WaitForSingleObject(wakeEvent_, 8);
+
+            if (latest.isDragging) {
+                // During drag, wait on wakeEvent_ (instant <0.05ms wakeup if cursor moves, ~65Hz live video if held!)
+                WaitForSingleObject(wakeEvent_, 14);
+            } else {
+                // Stationary video/scroll: sync directly to DWM's next composition frame!
+                if (FAILED(DwmFlush())) {
+                    WaitForSingleObject(wakeEvent_, 8);
+                }
             }
         } else {
             const ULONGLONG idleMs = now - lastMotionTick;
-            DWORD           waitMs = 12;
-            if (idleMs > 900) {
+            DWORD           waitMs = isDragging ? 14 : 12;
+            if (!isDragging && idleMs > 900) {
                 waitMs = 45; // Responsive <=45ms scroll start, 0% GPU on static desktop!
                 if (!trimmedAfterStartup) {
                     trimIdleMemory();
@@ -1912,7 +1875,6 @@ void LiquidGlassRenderer::WorkerLoop() {
         }
     }
 
-    ReleaseDragBackdropCache();
     if (mmHandle) {
         AvRevertMmThreadCharacteristics(mmHandle);
     }

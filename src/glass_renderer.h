@@ -85,9 +85,7 @@ private:
     // Returns: 1 = pixels changed & uploaded to bgTex_, 0 = identical (0% GPU!), -1 = capture failed
     int  CaptureRegionalDiff(const RECT& capRect, UINT capW, UINT capH, bool forceUpload, bool skipDiffCopy);
 
-    // Zero-lag drag backdrop cache (captured once at drag start, released on drag end -> <5MB idle RAM)
-    bool EnsureDragBackdropCache(HMONITOR hMon, const RECT& monBounds, float blurStrength);
-    void ReleaseDragBackdropCache();
+    RECT ReadLiveWindowRect() const;
 
     // Fast GPU-only copy while holding DXGI DDA frame lock (NEVER calls Map/Flush before ReleaseFrame!)
     // Returns: 1 = copied directly to bgTex_ (same adapter), 2 = copied to cross-adapter staging (upload after ReleaseFrame), 0 = failed
@@ -116,10 +114,17 @@ private:
     HWND   hwnd_      = nullptr;
     HANDLE wakeEvent_ = nullptr;
 
-    mutable std::mutex stateMutex_;
-    SharedState        state_{};
-    std::atomic<bool>  running_{false};
-    std::thread        worker_;
+    mutable std::mutex    stateMutex_;
+    SharedState           state_{};
+    // Lock-free atomic live window coordinates so UI WM_MOUSEMOVE never contends with renderer
+    std::atomic<LONG>     liveLeft_{0};
+    std::atomic<LONG>     liveTop_{0};
+    std::atomic<LONG>     liveRight_{88};
+    std::atomic<LONG>     liveBottom_{26};
+    std::atomic<bool>     liveDragging_{false};
+    std::atomic<uint64_t> geomSeq_{1};
+    std::atomic<bool>     running_{false};
+    std::thread           worker_;
 
     // GPU identity info
     mutable std::mutex infoMutex_;
@@ -233,17 +238,12 @@ private:
     RECT                                            lastDiffCapRect_{};
     bool                                            hasBackdrop_ = false;
 
-    // Zero-lag drag monitor backdrop cache (exists ONLY during active drag)
-    bool                                             dragCacheValid_ = false;
-    HMONITOR                                         dragCacheMon_   = nullptr;
-    RECT                                             dragCacheRect_{};
-    UINT                                             dragCacheW_     = 0;
-    UINT                                             dragCacheH_     = 0;
-    Microsoft::WRL::ComPtr<ID3D11Texture2D>          dragBgTex_;
-    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> dragBgSrv_;
-    Microsoft::WRL::ComPtr<ID3D11Texture2D>          dragBlurTex_;
-    Microsoft::WRL::ComPtr<ID3D11RenderTargetView>   dragBlurRtv_;
-    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> dragBlurSrv_;
+    // Exact screen rect currently held by live bgTex_ / blurFullTex_ for instant 0-lag UV re-projection
+    RECT                                            lastBgTexRect_{};
+    UINT                                            lastBgTexW_          = 0;
+    UINT                                            lastBgTexH_          = 0;
+    bool                                            bgBlurReady_         = false;
+    ULONGLONG                                       lastLiveCaptureTick_ = 0;
 };
 
 } // namespace gfx
