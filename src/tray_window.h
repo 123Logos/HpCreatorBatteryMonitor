@@ -37,7 +37,8 @@ private:
     void ApplyWindowStyles();
     void UpdateAlwaysOnTopHook();
     void UnhookAlwaysOnTop();
-    void ReinforceTopmost();
+    bool NeedsTopmostReinforce() const;
+    void ReinforceTopmost(bool force = false);
     void ApplyWindowPositionAndSize(bool resetToDefault = false);
     void ApplyCurrentExpandedGeometry(bool dragging);
     void NotifyRendererGeometry(bool dragging);

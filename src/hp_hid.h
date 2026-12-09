@@ -19,8 +19,7 @@ constexpr uint16_t kHpSignature = 0x0CF3;
 enum class ConnectionState : int {
     Disconnected = 0, // Dongle not found
     Sleeping     = 1, // Dongle present, mouse did not reply (asleep or off)
-    Connected    = 2, // Real battery reading received
-    Demo         = 3  // User enabled demo mode
+    Connected    = 2  // Real battery reading received
 };
 
 enum class ChargeState : int {

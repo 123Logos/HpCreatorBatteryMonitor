@@ -96,6 +96,8 @@ target_link_libraries(HpMouseBatteryGlass PRIVATE
     d3d11
     dxgi
     dcomp
+    dwmapi
+    avrt
     d2d1
     dwrite
     user32

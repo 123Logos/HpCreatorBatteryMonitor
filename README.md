@@ -10,7 +10,7 @@
   - `config.ini`（自动生成）：位置、锁定、穿透、主题、字色、渲染模式、折射/模糊度、全屏隐藏、轮询间隔等持久化配置
   - `hid_debug.log`（**默认关闭、零磁盘写入**）：仅在通过命令行参数 `--debug-hid` 或 `--dump-hid` 启动时生成
 
-## 核心特性（v1.5 终极体验版）
+## 核心特性（v1.7 WCAG 精准自适应字色 + 极速低延迟版）
 
 1. **真实 HP Creator 930/935 HID 协议与智能充电联动**：
    - 参考 `pop-os/mouse-configurator` 协议规范（Signature `0x0CF3`，Report ID `0x01`，电池查询 `kind=5`，电池事件 `kind=6`，固件查询 `kind=0/1`），完整解析 `kind=6` 协议报文。
@@ -19,16 +19,15 @@
    - **零默认磁盘 I/O**：常规启动完全不写 `hid_debug.log`，仅在命令行附加 `--debug-hid` 时记录纯净协议变化日志（亦保留 `--dump-hid` 一次性诊断参数）。
    - **多色分级电量条与充电视觉联动**：电池外框跟随当前字体颜色，电量填充条按电量直观分级（`>50%` 通透绿 / `21%~50%` 暖琥珀黄 / `<=20%` 警示红）；充电态优先呈现 Apple 翡翠绿填充 + 白色闪电与绿色“充电中”胶囊延展。
    - 支持 USB `WM_DEVICECHANGE` 热插拔自动重连、系统睡眠唤醒（`WM_POWERBROADCAST`）立即刷新、休眠状态记忆上次电量。
-2. **双主题 + 凸透镜放大光学 + GPU 自适应字色管线**：
-   - **浅色模式（100% 纯净透明）**：彻底去除一切灰/白底色混色（`tintMix = 0`），仅靠背景纹理光学折射、微色散与 1px 菲涅耳边缘高光展现真实水晶液滴质感。
-   - **深色模式（高通透暗调）**：极低暗调水晶混色（`0.05~0.15`），清澈通透。
-   - **凸透镜放大光学（`1.05x ~ 1.12x`）**：中心对背景 UV 施加向心收缩放大，边缘结合解析 SDF 法线做非线性透镜折射弯曲与 R/G/B 棱镜色散。
-   - **GPU 极速自适应字色（自动 / 黑色 / 白色）**：浅色模式默认“自动（随背景切换）”，在 NVIDIA GPU 上通过 `PS_AvgBackdrop1x1` 将胶囊区域背景平均为 `1×1` 像素，仅在背景变化或拖动后以 `<= 4Hz`（250ms 节流）非阻塞回读（`D3D11_MAP_FLAG_DO_NOT_WAIT`），按 $L = 0.299R + 0.587G + 0.114B$ 结合滞回区间（`>0.58` 切黑字、`<0.42` 切白字）无闪烁切换字色。
-   - **GPU 离屏缓存 UI + 60Hz 拖动节流**：Direct2D 文字与图标缓存为离屏 GPU 纹理，拖动与视频播放期间 **0 次 CPU D2D 重绘**，由 NVIDIA GPU 单 Pass 合成。
-   - **静止背景实时监测（真·液态玻璃）**：硬件 DDA（`DirtyRects + MoveRects`）与 Optimus 零分配 DIB 局部像素 Diff 双轨无缝衔接，静止 0% GPU、动态 60Hz 实时折射。
+2. **极速低延迟液态玻璃光学 + GPU 自适应字色管线**：
+   - **0 延迟队列与单帧直出**：DirectComposition SwapChain 开启 `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT` + `SetMaximumFrameLatency(1)`，`Present(0, 0)` 后立即 `DCompDevice->Commit()`；渲染线程通过 MMCSS `"Window Manager"` + `THREAD_PRIORITY_ABOVE_NORMAL` 极速唤醒。
+   - **动态画面全速跟随、静态 0% GPU**：硬件 DDA 与 `DwmFlush()` 对齐的 Optimus 区域 Diff 双轨无人工低帧上限；拖动胶囊时启用全屏缓存纹理 0 延迟 GPU UV 重投影（松手立即释放回收显存）。
+   - **双主题 + 凸透镜放大光学（`1.05x ~ 1.12x`）**：浅色模式 100% 纯净透明（`tintMix = 0`），深色模式极低暗调通透，结合解析 SDF 法线实现非线性折射弯曲与 R/G/B 棱镜色散。
+   - **WCAG 线性感知自适应字色（自动 / 黑色 / 白色）**：GPU 仅采样胶囊中心 65% 核心文字区，逐点转线性亮度（$C^{2.2}$）并计算 WCAG 相对亮度 $L_{\text{lin}} = 0.2126 R_{\text{lin}} + 0.7152 G_{\text{lin}} + 0.0722 B_{\text{lin}}$，通过双缓冲 Ping-Pong Staging 以 `55ms` 极速非阻塞 `DO_NOT_WAIT` 回读，结合 WCAG 滞回区间（`>0.23` 切黑字、`<0.14` 切白字）与 1px 反色微光晕，中灰/明暗交界清晰锐利。
+   - **GPU 离屏缓存 UI**：Direct2D 文字与图标缓存为离屏 GPU 纹理，拖动与视频播放期间 **0 次 CPU D2D 重绘**。
 3. **强化置顶与点击展开卡片**：
    - 默认 `88×26 DIP` 圆角胶囊，`WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP`。
-   - **锁定最顶层（Always on Top）**：支持托盘与 `config.ini` 开关（默认开启），通过零空转的 `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` 在窗口焦点切换或点击任务栏时即时强化 `HWND_TOPMOST`。
+   - **智能防干扰置顶（Always on Top）**：支持托盘与 `config.ini` 开关（默认开启），通过 `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` 120ms 异步合并 + 真实 Z-Order 遮挡检测（`DWMWA_CLOAKED` 过滤），仅在被遮挡时轻触补置顶，绝不干扰浏览器视频销毁。
    - **4px 阈值状态机**：展开态拖拽松手绝不误触收起；单击平滑展开为 `152×64 DIP` 详情卡片，展示连接/充电状态、同步时间与一键“固定/解锁悬浮窗”图标按钮。
 
 ## 从源码编译

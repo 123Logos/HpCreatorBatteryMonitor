@@ -93,8 +93,6 @@ Config LoadConfig() {
     cfg.blurStrength       = std::clamp(ReadIniFloat(kSection, L"BlurStrength", cfg.blurStrength, path.c_str()), 0.2f, 2.0f);
     cfg.pollIntervalSec    = std::clamp(static_cast<int>(GetPrivateProfileIntW(kSection, L"PollIntervalSec", cfg.pollIntervalSec, path.c_str())), 15, 300);
     cfg.hideInFullscreen   = GetPrivateProfileIntW(kSection, L"HideInFullscreen", 1, path.c_str()) != 0;
-    cfg.demoMode           = GetPrivateProfileIntW(kSection, L"DemoMode", 0, path.c_str()) != 0;
-    cfg.demoPercent        = std::clamp(static_cast<int>(GetPrivateProfileIntW(kSection, L"DemoPercent", cfg.demoPercent, path.c_str())), 1, 100);
     return cfg;
 }
 
@@ -114,8 +112,6 @@ void SaveConfig(const Config& cfg) {
     WriteIniFloat(kSection, L"BlurStrength", cfg.blurStrength, path.c_str());
     WriteIniInt(kSection, L"PollIntervalSec", cfg.pollIntervalSec, path.c_str());
     WriteIniInt(kSection, L"HideInFullscreen", cfg.hideInFullscreen ? 1 : 0, path.c_str());
-    WriteIniInt(kSection, L"DemoMode", cfg.demoMode ? 1 : 0, path.c_str());
-    WriteIniInt(kSection, L"DemoPercent", cfg.demoPercent, path.c_str());
 }
 
 bool IsAutoStartEnabled() {

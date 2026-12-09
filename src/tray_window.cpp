@@ -2,6 +2,7 @@
 
 #include <initguid.h>
 #include <dbt.h>
+#include <dwmapi.h>
 #include <hidclass.h>
 #include <shellapi.h>
 #include <windowsx.h>
@@ -21,6 +22,7 @@ constexpr UINT     kMsgBatteryUpdate  = WM_APP + 102;
 constexpr UINT_PTR kTimerFullscreen   = 1;
 constexpr UINT_PTR kTimerExpandAnim   = 2;
 constexpr UINT_PTR kTimerDevDebounce  = 3;
+constexpr UINT_PTR kTimerTopmostCheck = 4;
 
 // Explicit GUID_DEVINTERFACE_HID {4D1E55B2-F16F-11CF-88CB-001111000030}
 constexpr GUID kGuidDevInterfaceHid = {
@@ -55,7 +57,6 @@ enum MenuCmd : UINT {
     IDM_BLUR_CRISP      = 1030,
     IDM_BLUR_BAL        = 1031,
     IDM_BLUR_FROSTED    = 1032,
-    IDM_DEMO_MODE       = 1040,
     IDM_AUTOSTART       = 1050,
     IDM_OPEN_LOG        = 1051,
     IDM_EXIT            = 1099
@@ -178,6 +179,7 @@ void TrayWindow::Shutdown() {
         KillTimer(hwnd_, kTimerFullscreen);
         KillTimer(hwnd_, kTimerExpandAnim);
         KillTimer(hwnd_, kTimerDevDebounce);
+        KillTimer(hwnd_, kTimerTopmostCheck);
     }
     batteryMonitor_.Stop();
     renderer_.Shutdown();
@@ -235,22 +237,55 @@ void TrayWindow::UpdateAlwaysOnTopHook() {
                 nullptr, &TrayWindow::WinEventProcStatic,
                 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         }
-        ReinforceTopmost();
+        ReinforceTopmost(/*force=*/true);
     } else {
         UnhookAlwaysOnTop();
     }
 }
 
 void TrayWindow::UnhookAlwaysOnTop() {
+    if (hwnd_) {
+        KillTimer(hwnd_, kTimerTopmostCheck);
+    }
     if (fgEventHook_) {
         UnhookWinEvent(fgEventHook_);
         fgEventHook_ = nullptr;
     }
 }
 
-void TrayWindow::ReinforceTopmost() {
+bool TrayWindow::NeedsTopmostReinforce() const {
+    if (!hwnd_ || !cfg_.alwaysOnTop || hiddenByFullscreen_ || !IsWindowVisible(hwnd_)) return false;
+    if ((GetWindowLongPtrW(hwnd_, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) return true;
+
+    RECT myRc{};
+    if (!GetWindowRect(hwnd_, &myRc) || IsRectEmpty(&myRc)) return false;
+
+    // Walk windows strictly above us in Z-order; only reinforce if a visible, uncloaked window
+    // actually overlaps our capsule (avoids perturbing DWM/Edge MPO when already unobstructed!).
+    for (HWND w = GetWindow(hwnd_, GW_HWNDPREV); w != nullptr; w = GetWindow(w, GW_HWNDPREV)) {
+        if (!IsWindowVisible(w) || IsIconic(w)) continue;
+
+        BOOL cloaked = FALSE;
+        if (SUCCEEDED(DwmGetWindowAttribute(w, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) {
+            continue;
+        }
+
+        RECT wr{};
+        if (!GetWindowRect(w, &wr) || IsRectEmpty(&wr)) continue;
+
+        RECT inter{};
+        if (IntersectRect(&inter, &myRc, &wr)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void TrayWindow::ReinforceTopmost(bool force) {
     if (!hwnd_ || !cfg_.alwaysOnTop || hiddenByFullscreen_ || !IsWindowVisible(hwnd_)) return;
-    SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    if (!force && !NeedsTopmostReinforce()) return;
+    SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING);
 }
 
 void CALLBACK TrayWindow::WinEventProcStatic(HWINEVENTHOOK, DWORD event, HWND hwndFg,
@@ -258,10 +293,9 @@ void CALLBACK TrayWindow::WinEventProcStatic(HWINEVENTHOOK, DWORD event, HWND hw
     if (event != EVENT_SYSTEM_FOREGROUND || idObject != OBJID_WINDOW) return;
     TrayWindow* self = gActiveTrayWindow;
     if (!self || !self->hwnd_ || !self->cfg_.alwaysOnTop || hwndFg == self->hwnd_) return;
-    if (self->cfg_.hideInFullscreen) {
-        self->CheckFullscreenAutoHide();
-    }
-    self->ReinforceTopmost();
+    // Defer 120ms asynchronously (coalesced) so we NEVER interrupt DWM/Edge mid-teardown
+    // when closing a Bilibili video tab or switching hardware-accelerated pages!
+    SetTimer(self->hwnd_, kTimerTopmostCheck, 120, nullptr);
 }
 
 void TrayWindow::ApplyWindowPositionAndSize(bool resetToDefault) {
@@ -297,7 +331,7 @@ void TrayWindow::ApplyWindowPositionAndSize(bool resetToDefault) {
 }
 
 bool TrayWindow::IsChargingVisual() const {
-    return !cfg_.demoMode && latestStatus_.charging;
+    return latestStatus_.charging;
 }
 
 int TrayWindow::EffectiveCollapsedWidthDip() const {
@@ -499,10 +533,9 @@ HICON TrayWindow::CreateDynamicBatteryIcon(int percent, bool charging, bool conn
 void TrayWindow::AddOrUpdateTrayIcon(bool add) {
     if (!hwnd_) return;
 
-    const bool isDemo    = cfg_.demoMode;
-    const bool connected = isDemo || (latestStatus_.state == hp::ConnectionState::Connected);
-    const int  pct       = isDemo ? cfg_.demoPercent : latestStatus_.percent;
-    const bool charging  = !isDemo && latestStatus_.charging;
+    const bool connected = (latestStatus_.state == hp::ConnectionState::Connected);
+    const int  pct       = latestStatus_.percent;
+    const bool charging  = latestStatus_.charging;
 
     HICON newIcon = CreateDynamicBatteryIcon(pct, charging, connected);
     if (newIcon) {
@@ -519,9 +552,7 @@ void TrayWindow::AddOrUpdateTrayIcon(bool add) {
     nid.hIcon            = trayIcon_ ? trayIcon_ : LoadIconW(nullptr, IDI_APPLICATION);
 
     std::wstring tip;
-    if (isDemo) {
-        tip = L"HP Creator 电量监视器 · 演示 " + std::to_wstring(cfg_.demoPercent) + L"%";
-    } else if (latestStatus_.state == hp::ConnectionState::Connected) {
+    if (latestStatus_.state == hp::ConnectionState::Connected) {
         tip = L"HP Creator 2.4G: " + std::to_wstring(latestStatus_.percent) + L"%";
         if (latestStatus_.charging) tip += L" (充电中)";
         if (!latestStatus_.firmwareVersion.empty()) {
@@ -563,9 +594,7 @@ void TrayWindow::ShowContextMenu() {
     if (!hMenu) return;
 
     std::wstring header;
-    if (cfg_.demoMode) {
-        header = L"HP Creator 930/935 · 演示 " + std::to_wstring(cfg_.demoPercent) + L"%";
-    } else if (latestStatus_.state == hp::ConnectionState::Connected) {
+    if (latestStatus_.state == hp::ConnectionState::Connected) {
         header = L"HP Creator · " + std::to_wstring(latestStatus_.percent) + L"%";
         if (latestStatus_.charging) header += L" ⚡";
         if (!latestStatus_.firmwareVersion.empty()) {
@@ -637,8 +666,6 @@ void TrayWindow::ShowContextMenu() {
     AppendMenuW(hBlurMenu, MF_STRING | (ApproxEq(cfg_.blurStrength, 1.55f) ? MF_CHECKED : 0),
                 IDM_BLUR_FROSTED, L"磨砂 (1.55x)");
     AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hBlurMenu), L"背景模糊度");
-
-    AppendMenuW(hMenu, MF_STRING | (cfg_.demoMode ? MF_CHECKED : 0), IDM_DEMO_MODE, L"演示模式（86% 电量预览）");
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
 
     AppendMenuW(hMenu, MF_STRING | (IsAutoStartEnabled() ? MF_CHECKED : 0), IDM_AUTOSTART, L"开机自启动");
@@ -766,13 +793,6 @@ void TrayWindow::HandleMenuCommand(UINT cmdId) {
             cfg_.blurStrength = 1.55f;
             SaveConfig(cfg_);
             renderer_.UpdateConfig(cfg_);
-            break;
-        case IDM_DEMO_MODE:
-            cfg_.demoMode = !cfg_.demoMode;
-            SaveConfig(cfg_);
-            renderer_.UpdateConfig(cfg_);
-            SyncChargingPillGeometry();
-            AddOrUpdateTrayIcon(false);
             break;
         case IDM_AUTOSTART:
             SetAutoStartEnabled(!IsAutoStartEnabled());
@@ -1050,6 +1070,12 @@ LRESULT TrayWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             } else if (wParam == kTimerDevDebounce) {
                 KillTimer(hwnd, kTimerDevDebounce);
                 batteryMonitor_.NotifyDeviceChange();
+            } else if (wParam == kTimerTopmostCheck) {
+                KillTimer(hwnd, kTimerTopmostCheck);
+                if (cfg_.hideInFullscreen) {
+                    CheckFullscreenAutoHide();
+                }
+                ReinforceTopmost(/*force=*/false);
             }
             return 0;
 

@@ -35,8 +35,6 @@ struct Config {
     float      blurStrength       = 1.0f;  // 0.55 (Crisp), 1.0 (Balanced), 1.55 (Frosted)
     int        pollIntervalSec    = 45;
     bool       hideInFullscreen   = true;
-    bool       demoMode           = false;
-    int        demoPercent        = 86;
 };
 
 std::wstring GetExeDirectory();

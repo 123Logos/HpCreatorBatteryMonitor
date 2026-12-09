@@ -1,5 +1,8 @@
 #include "glass_renderer.h"
 
+#include <avrt.h>
+#include <dwmapi.h>
+
 #include "vs_fullscreen.h"
 #include "ps_kawase_down.h"
 #include "ps_kawase_up.h"
@@ -110,6 +113,12 @@ void LiquidGlassRenderer::Shutdown() {
     }
     ReleaseDuplication();
     ReleaseReusableDib();
+    ReleaseDragBackdropCache();
+
+    if (frameLatencyWaitable_) {
+        CloseHandle(frameLatencyWaitable_);
+        frameLatencyWaitable_ = nullptr;
+    }
 
     brushChargingGreen_.Reset();
     brushCutout_.Reset();
@@ -133,6 +142,7 @@ void LiquidGlassRenderer::Shutdown() {
     dcompTarget_.Reset();
     dcompDevice_.Reset();
     backBufferRtv_.Reset();
+    swapChain2_.Reset();
     swapChain_.Reset();
     bgSrv_.Reset();
     bgTex_.Reset();
@@ -142,7 +152,9 @@ void LiquidGlassRenderer::Shutdown() {
     blurFullSrv_.Reset();
     blurFullRtv_.Reset();
     blurFullTex_.Reset();
-    lumaStagingTex_.Reset();
+    lumaStagingTex_[0].Reset();
+    lumaStagingTex_[1].Reset();
+    lumaPendingIdx_ = -1;
     lumaRtv_.Reset();
     lumaRtTex_.Reset();
     cbGlass_.Reset();
@@ -165,9 +177,7 @@ void LiquidGlassRenderer::UpdateConfig(const app::Config& cfg) {
         const bool uiChanged =
             (state_.cfg.theme != cfg.theme) ||
             (state_.cfg.inkColor != cfg.inkColor) ||
-            (state_.cfg.locked != cfg.locked) ||
-            (state_.cfg.demoMode != cfg.demoMode) ||
-            (state_.cfg.demoPercent != cfg.demoPercent);
+            (state_.cfg.locked != cfg.locked);
         if (state_.cfg.inkColor != cfg.inkColor && cfg.inkColor == app::InkColor::Auto) {
             resetAutoInkFlag_ = true;
         }
@@ -325,6 +335,11 @@ bool LiquidGlassRenderer::CreateRenderDevice() {
         if (FAILED(hr)) return false;
     }
 
+    ComPtr<IDXGIDevice1> dxgiDev1;
+    if (SUCCEEDED(renderDevice_.As(&dxgiDev1))) {
+        dxgiDev1->SetMaximumFrameLatency(1);
+    }
+
     ComPtr<IDXGIDevice> dxgiDev;
     if (FAILED(renderDevice_.As(&dxgiDev))) return false;
 
@@ -418,7 +433,7 @@ bool LiquidGlassRenderer::CreateShaders() {
 }
 
 bool LiquidGlassRenderer::EnsureLumaTargets() {
-    if (lumaRtTex_ && lumaRtv_ && lumaStagingTex_) return true;
+    if (lumaRtTex_ && lumaRtv_ && lumaStagingTex_[0] && lumaStagingTex_[1]) return true;
 
     D3D11_TEXTURE2D_DESC rtDesc{};
     rtDesc.Width      = 1;
@@ -436,7 +451,11 @@ bool LiquidGlassRenderer::EnsureLumaTargets() {
     stDesc.Usage                = D3D11_USAGE_STAGING;
     stDesc.BindFlags            = 0;
     stDesc.CPUAccessFlags       = D3D11_CPU_ACCESS_READ;
-    if (FAILED(renderDevice_->CreateTexture2D(&stDesc, nullptr, &lumaStagingTex_))) return false;
+    for (int i = 0; i < 2; ++i) {
+        if (FAILED(renderDevice_->CreateTexture2D(&stDesc, nullptr, &lumaStagingTex_[i]))) return false;
+    }
+    lumaWriteIdx_   = 0;
+    lumaPendingIdx_ = -1;
     return true;
 }
 
@@ -451,39 +470,42 @@ bool LiquidGlassRenderer::ResolveEffectiveBlackInk(const SharedState& s) const {
 }
 
 bool LiquidGlassRenderer::TryHarvestGpuLumaSample(const SharedState& s) {
-    if (!lumaCopyPending_ || !lumaStagingTex_ || !renderCtx_) return false;
-
-    D3D11_MAPPED_SUBRESOURCE mapped{};
-    HRESULT hr = renderCtx_->Map(lumaStagingTex_.Get(), 0, D3D11_MAP_READ,
-                                 D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
-    if (hr == DXGI_ERROR_WAS_STILL_DRAWING) {
-        return false; // Never stall the render pipeline!
-    }
-    if (FAILED(hr)) {
-        lumaCopyPending_ = false;
+    if (lumaPendingIdx_ < 0 || lumaPendingIdx_ > 1 || !lumaStagingTex_[lumaPendingIdx_] || !renderCtx_) {
         return false;
     }
 
-    const auto* px = static_cast<const uint8_t*>(mapped.pData);
-    const float r  = static_cast<float>(px[0]) / 255.0f;
-    const float g  = static_cast<float>(px[1]) / 255.0f;
-    const float b  = static_cast<float>(px[2]) / 255.0f;
-    renderCtx_->Unmap(lumaStagingTex_.Get(), 0);
-    lumaCopyPending_ = false;
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    HRESULT hr = renderCtx_->Map(lumaStagingTex_[lumaPendingIdx_].Get(), 0, D3D11_MAP_READ,
+                                 D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+    if (hr == DXGI_ERROR_WAS_STILL_DRAWING) {
+        return false; // Strict non-blocking: never stall GPU or DWM!
+    }
+    if (FAILED(hr)) {
+        lumaPendingIdx_ = -1;
+        return false;
+    }
 
-    // Perceptual luminance: L = 0.299R + 0.587G + 0.114B
-    const float L = 0.299f * r + 0.587f * g + 0.114f * b;
+    // Shader already averaged per-tap linear RGB (C_lin = C^2.2) across the center 65% text region
+    const auto* px   = static_cast<const uint8_t*>(mapped.pData);
+    const float linR = static_cast<float>(px[0]) / 255.0f;
+    const float linG = static_cast<float>(px[1]) / 255.0f;
+    const float linB = static_cast<float>(px[2]) / 255.0f;
+    renderCtx_->Unmap(lumaStagingTex_[lumaPendingIdx_].Get(), 0);
+    lumaPendingIdx_ = -1;
+
+    // WCAG 2.1 linear relative luminance: L_lin = 0.2126 R_lin + 0.7152 G_lin + 0.0722 B_lin
+    const float lLin = 0.2126f * linR + 0.7152f * linG + 0.0722f * linB;
 
     const bool prevEffective = ResolveEffectiveBlackInk(s);
     if (!autoInkInitialized_) {
-        autoInkIsBlack_     = (L >= 0.50f);
+        autoInkIsBlack_     = (lLin >= 0.179f); // WCAG equal-contrast midpoint (0.179)
         autoInkInitialized_ = true;
-    } else if (L > 0.58f) {
+    } else if (lLin > 0.23f) {
         autoInkIsBlack_ = true;  // Bright backdrop -> crisp Black ink
-    } else if (L < 0.42f) {
-        autoInkIsBlack_ = false; // Dark backdrop -> crisp White ink
+    } else if (lLin < 0.14f) {
+        autoInkIsBlack_ = false; // Dark / mid-gray backdrop -> crisp White ink
     }
-    // In [0.42, 0.58] hysteresis deadband: hold previous ink to prevent flicker!
+    // In [0.14, 0.23] WCAG hysteresis deadband: hold previous ink to prevent boundary flicker!
 
     const bool newEffective = ResolveEffectiveBlackInk(s);
     if (newEffective != prevEffective) {
@@ -518,10 +540,16 @@ bool LiquidGlassRenderer::CreateSwapChainAndDComp(UINT width, UINT height, UINT 
         scDesc.Scaling     = DXGI_SCALING_STRETCH;
         scDesc.SwapEffect  = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
         scDesc.AlphaMode   = DXGI_ALPHA_MODE_PREMULTIPLIED;
+        scDesc.Flags       = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
 
         HRESULT hr = dxgiFactory_->CreateSwapChainForComposition(
             renderDevice_.Get(), &scDesc, nullptr, &swapChain_);
         if (FAILED(hr)) return false;
+
+        if (SUCCEEDED(swapChain_.As(&swapChain2_))) {
+            swapChain2_->SetMaximumFrameLatency(1);
+            frameLatencyWaitable_ = swapChain2_->GetFrameLatencyWaitableObject();
+        }
 
         ComPtr<IDXGIDevice> dxgiDev;
         if (FAILED(renderDevice_.As(&dxgiDev))) return false;
@@ -533,7 +561,9 @@ bool LiquidGlassRenderer::CreateSwapChainAndDComp(UINT width, UINT height, UINT 
         if (FAILED(dcompTarget_->SetRoot(dcompVisual_.Get()))) return false;
         if (FAILED(dcompDevice_->Commit())) return false;
     } else {
-        HRESULT hr = swapChain_->ResizeBuffers(2, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, 0);
+        HRESULT hr = swapChain_->ResizeBuffers(
+            2, width, height, DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);
         if (FAILED(hr)) return false;
         if (dcompDevice_) dcompDevice_->Commit();
     }
@@ -646,7 +676,10 @@ bool LiquidGlassRenderer::EnsureCaptureTextures(UINT capW, UINT capH) {
 
 void LiquidGlassRenderer::ReleaseDuplication() {
     duplication_.Reset();
-    captureStagingTex_.Reset();
+    captureStagingTex_[0].Reset();
+    captureStagingTex_[1].Reset();
+    captureStagingWriteIdx_ = 0;
+    captureStagingReadIdx_  = -1;
     stagingW_ = 0;
     stagingH_ = 0;
     captureCtx_.Reset();
@@ -657,10 +690,14 @@ void LiquidGlassRenderer::ReleaseDuplication() {
 bool LiquidGlassRenderer::EnsureDuplicationForMonitor(HMONITOR hMon) {
     if (!hMon) return false;
     if (duplication_ && currentMonitor_ == hMon) return true;
+    // Once a monitor definitively reports DXGI_ERROR_UNSUPPORTED (Optimus hybrid),
+    // never spam DWM with repeated DuplicateOutput attempts until WM_DISPLAYCHANGE!
+    if (ddaUnsupportedOnMonitor_ && currentMonitor_ == hMon) {
+        return false;
+    }
 
-    const ULONGLONG now           = GetTickCount64();
-    const ULONGLONG retryInterval = (ddaUnsupportedOnMonitor_ && currentMonitor_ == hMon) ? 30000ULL : 1200ULL;
-    if ((now - lastDdaRetryTick_) < retryInterval) {
+    const ULONGLONG now = GetTickCount64();
+    if ((now - lastDdaRetryTick_) < 1500ULL) {
         return false;
     }
     lastDdaRetryTick_ = now;
@@ -845,10 +882,168 @@ int LiquidGlassRenderer::CaptureRegionalDiff(const RECT& capRect, UINT capW, UIN
     return 1;
 }
 
-bool LiquidGlassRenderer::CopyDesktopRegionToBgTex(ID3D11Texture2D* desktopTex,
-                                                   const RECT& srcRectInOutput,
-                                                   UINT capW, UINT capH) {
-    if (!desktopTex || !EnsureCaptureTextures(capW, capH)) return false;
+void LiquidGlassRenderer::ReleaseDragBackdropCache() {
+    dragBlurSrv_.Reset();
+    dragBlurRtv_.Reset();
+    dragBlurTex_.Reset();
+    dragBgSrv_.Reset();
+    dragBgTex_.Reset();
+    dragCacheValid_ = false;
+    dragCacheMon_   = nullptr;
+    dragCacheRect_  = {};
+    dragCacheW_     = 0;
+    dragCacheH_     = 0;
+}
+
+bool LiquidGlassRenderer::EnsureDragBackdropCache(HMONITOR hMon, const RECT& monBounds, float blurStrength) {
+    const UINT w = static_cast<UINT>(std::max<LONG>(16, monBounds.right - monBounds.left));
+    const UINT h = static_cast<UINT>(std::max<LONG>(16, monBounds.bottom - monBounds.top));
+    if (dragCacheValid_ && dragCacheMon_ == hMon && dragCacheW_ == w && dragCacheH_ == h &&
+        RectsEqual(dragCacheRect_, monBounds)) {
+        return true;
+    }
+
+    ReleaseDragBackdropCache();
+
+    // Capture full monitor once at drag start (WDA_EXCLUDEFROMCAPTURE hides our pill automatically!)
+    HDC screenDc = GetDC(nullptr);
+    if (!screenDc) return false;
+    HDC memDc = CreateCompatibleDC(screenDc);
+    if (!memDc) {
+        ReleaseDC(nullptr, screenDc);
+        return false;
+    }
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth       = static_cast<LONG>(w);
+    bmi.bmiHeader.biHeight      = -static_cast<LONG>(h);
+    bmi.bmiHeader.biPlanes      = 1;
+    bmi.bmiHeader.biBitCount    = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void*   bits = nullptr;
+    HBITMAP bmp  = CreateDIBSection(memDc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!bmp || !bits) {
+        DeleteDC(memDc);
+        ReleaseDC(nullptr, screenDc);
+        return false;
+    }
+
+    HGDIOBJ oldObj = SelectObject(memDc, bmp);
+    BOOL    ok     = BitBlt(memDc, 0, 0, static_cast<int>(w), static_cast<int>(h),
+                            screenDc, monBounds.left, monBounds.top, SRCCOPY);
+    ReleaseDC(nullptr, screenDc);
+
+    if (!ok) {
+        SelectObject(memDc, oldObj);
+        DeleteObject(bmp);
+        DeleteDC(memDc);
+        return false;
+    }
+
+    auto createTex = [&](UINT tw, UINT th, UINT bindFlags, const D3D11_SUBRESOURCE_DATA* initData,
+                         ComPtr<ID3D11Texture2D>& tex, ComPtr<ID3D11ShaderResourceView>& srv,
+                         ComPtr<ID3D11RenderTargetView>* rtv) -> bool {
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width      = tw;
+        td.Height     = th;
+        td.MipLevels  = 1;
+        td.ArraySize  = 1;
+        td.Format     = DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.SampleDesc = {1, 0};
+        td.Usage      = D3D11_USAGE_DEFAULT;
+        td.BindFlags  = bindFlags;
+        if (FAILED(renderDevice_->CreateTexture2D(&td, initData, &tex))) return false;
+        if (FAILED(renderDevice_->CreateShaderResourceView(tex.Get(), nullptr, &srv))) return false;
+        if (rtv) {
+            if (FAILED(renderDevice_->CreateRenderTargetView(tex.Get(), nullptr, rtv->GetAddressOf())))
+                return false;
+        }
+        return true;
+    };
+
+    D3D11_SUBRESOURCE_DATA initData{};
+    initData.pSysMem     = bits;
+    initData.SysMemPitch = w * 4;
+
+    bool created = createTex(w, h, D3D11_BIND_SHADER_RESOURCE, &initData, dragBgTex_, dragBgSrv_, nullptr);
+
+    // Free temporary system-RAM DIB immediately (zero resident CPU RAM!)
+    SelectObject(memDc, oldObj);
+    DeleteObject(bmp);
+    DeleteDC(memDc);
+
+    if (!created) {
+        ReleaseDragBackdropCache();
+        return false;
+    }
+
+    // Pre-blur the drag monitor texture ONCE on NVIDIA GPU so every subsequent mouse-move is a single 0.05ms shader pass!
+    const UINT halfW = std::max<UINT>(8, w / 2);
+    const UINT halfH = std::max<UINT>(8, h / 2);
+    ComPtr<ID3D11Texture2D>          tempHalfTex;
+    ComPtr<ID3D11ShaderResourceView> tempHalfSrv;
+    ComPtr<ID3D11RenderTargetView>   tempHalfRtv;
+    if (!createTex(halfW, halfH, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, nullptr,
+                   tempHalfTex, tempHalfSrv, &tempHalfRtv) ||
+        !createTex(w, h, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, nullptr,
+                   dragBlurTex_, dragBlurSrv_, &dragBlurRtv_)) {
+        ReleaseDragBackdropCache();
+        return false;
+    }
+
+    renderCtx_->IASetInputLayout(nullptr);
+    renderCtx_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    renderCtx_->VSSetShader(vsFullscreen_.Get(), nullptr, 0);
+    ID3D11SamplerState* samps[] = {linearClampSampler_.Get()};
+    renderCtx_->PSSetSamplers(0, 1, samps);
+    ID3D11Buffer* cbs[] = {cbBlur_.Get()};
+    renderCtx_->PSSetConstantBuffers(0, 1, cbs);
+
+    // Downsample
+    {
+        BlurConstants bc{1.0f / static_cast<float>(w), 1.0f / static_cast<float>(h), 0.68f * blurStrength, 0.0f};
+        renderCtx_->UpdateSubresource(cbBlur_.Get(), 0, nullptr, &bc, 0, 0);
+        D3D11_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(halfW), static_cast<float>(halfH), 0.0f, 1.0f};
+        renderCtx_->RSSetViewports(1, &vp);
+        ID3D11RenderTargetView* rtvs[] = {tempHalfRtv.Get()};
+        renderCtx_->OMSetRenderTargets(1, rtvs, nullptr);
+        ID3D11ShaderResourceView* srvs[] = {dragBgSrv_.Get()};
+        renderCtx_->PSSetShaderResources(0, 1, srvs);
+        renderCtx_->PSSetShader(psKawaseDown_.Get(), nullptr, 0);
+        renderCtx_->Draw(3, 0);
+    }
+    // Upsample
+    {
+        BlurConstants bc{1.0f / static_cast<float>(halfW), 1.0f / static_cast<float>(halfH), 1.05f * blurStrength, 0.0f};
+        renderCtx_->UpdateSubresource(cbBlur_.Get(), 0, nullptr, &bc, 0, 0);
+        D3D11_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h), 0.0f, 1.0f};
+        renderCtx_->RSSetViewports(1, &vp);
+        ID3D11RenderTargetView* rtvs[] = {dragBlurRtv_.Get()};
+        renderCtx_->OMSetRenderTargets(1, rtvs, nullptr);
+        ID3D11ShaderResourceView* srvs[] = {tempHalfSrv.Get()};
+        renderCtx_->PSSetShaderResources(0, 1, srvs);
+        renderCtx_->PSSetShader(psKawaseUp_.Get(), nullptr, 0);
+        renderCtx_->Draw(3, 0);
+    }
+    ID3D11ShaderResourceView* nullSrvs[2] = {nullptr, nullptr};
+    renderCtx_->PSSetShaderResources(0, 2, nullSrvs);
+    renderCtx_->OMSetRenderTargets(0, nullptr, nullptr);
+
+    dragCacheValid_ = true;
+    dragCacheMon_   = hMon;
+    dragCacheRect_  = monBounds;
+    dragCacheW_     = w;
+    dragCacheH_     = h;
+    return true;
+}
+
+int LiquidGlassRenderer::CopyDesktopRegionFastInLock(ID3D11Texture2D* desktopTex,
+                                                     const RECT& srcRectInOutput,
+                                                     UINT capW, UINT capH,
+                                                     UINT& outCopyW, UINT& outCopyH) {
+    if (!desktopTex || !bgTex_) return 0;
 
     D3D11_TEXTURE2D_DESC dDesc{};
     desktopTex->GetDesc(&dDesc);
@@ -859,16 +1054,22 @@ bool LiquidGlassRenderer::CopyDesktopRegionToBgTex(ID3D11Texture2D* desktopTex,
     const UINT srcBottom = static_cast<UINT>(std::clamp<LONG>(srcRectInOutput.bottom, srcTop + 1, static_cast<LONG>(dDesc.Height)));
     const UINT copyW     = std::min(capW, srcRight - srcLeft);
     const UINT copyH     = std::min(capH, srcBottom - srcTop);
+    outCopyW             = copyW;
+    outCopyH             = copyH;
 
     D3D11_BOX srcBox{srcLeft, srcTop, 0, srcLeft + copyW, srcTop + copyH, 1};
 
+    // Fast path (same adapter): single GPU-to-GPU CopySubresourceRegion, then caller immediately calls ReleaseFrame()!
     if (captureDevice_.Get() == renderDevice_.Get()) {
         renderCtx_->CopySubresourceRegion(bgTex_.Get(), 0, 0, 0, 0, desktopTex, 0, &srcBox);
-        return true;
+        return 1;
     }
 
-    if (!captureStagingTex_ || stagingW_ != capW || stagingH_ != capH) {
-        captureStagingTex_.Reset();
+    // Cross-adapter path: ONLY issue GPU CopySubresourceRegion into ping-pong staging here!
+    // NEVER call Map() or UpdateSubresource() while holding IDXGIOutputDuplication::AcquireNextFrame!
+    if (!captureStagingTex_[0] || !captureStagingTex_[1] || stagingW_ != capW || stagingH_ != capH) {
+        captureStagingTex_[0].Reset();
+        captureStagingTex_[1].Reset();
         D3D11_TEXTURE2D_DESC sd{};
         sd.Width          = capW;
         sd.Height         = capH;
@@ -878,23 +1079,42 @@ bool LiquidGlassRenderer::CopyDesktopRegionToBgTex(ID3D11Texture2D* desktopTex,
         sd.SampleDesc     = {1, 0};
         sd.Usage          = D3D11_USAGE_STAGING;
         sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        if (FAILED(captureDevice_->CreateTexture2D(&sd, nullptr, &captureStagingTex_))) {
-            return false;
+        for (int i = 0; i < 2; ++i) {
+            if (FAILED(captureDevice_->CreateTexture2D(&sd, nullptr, &captureStagingTex_[i]))) {
+                return 0;
+            }
         }
-        stagingW_ = capW;
-        stagingH_ = capH;
+        stagingW_               = capW;
+        stagingH_               = capH;
+        captureStagingWriteIdx_ = 0;
+        captureStagingReadIdx_  = -1;
     }
 
-    captureCtx_->CopySubresourceRegion(captureStagingTex_.Get(), 0, 0, 0, 0, desktopTex, 0, &srcBox);
+    captureCtx_->CopySubresourceRegion(captureStagingTex_[captureStagingWriteIdx_].Get(),
+                                       0, 0, 0, 0, desktopTex, 0, &srcBox);
+    captureStagingReadIdx_  = captureStagingWriteIdx_;
+    captureStagingWriteIdx_ ^= 1;
+    return 2;
+}
 
-    D3D11_MAPPED_SUBRESOURCE mapped{};
-    if (FAILED(captureCtx_->Map(captureStagingTex_.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+bool LiquidGlassRenderer::UploadCrossAdapterStagingAfterUnlock(UINT copyW, UINT copyH) {
+    if (captureStagingReadIdx_ < 0 || captureStagingReadIdx_ > 1 ||
+        !captureStagingTex_[captureStagingReadIdx_] || !captureCtx_ || !renderCtx_ || !bgTex_) {
         return false;
+    }
+
+    // Non-blocking readback strictly AFTER ReleaseFrame()!
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    HRESULT hr = captureCtx_->Map(captureStagingTex_[captureStagingReadIdx_].Get(), 0,
+                                  D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+    if (FAILED(hr)) {
+        return false; // DXGI_ERROR_WAS_STILL_DRAWING -> skip without blocking DWM!
     }
 
     D3D11_BOX dstBox{0, 0, 0, copyW, copyH, 1};
     renderCtx_->UpdateSubresource(bgTex_.Get(), 0, &dstBox, mapped.pData, mapped.RowPitch, 0);
-    captureCtx_->Unmap(captureStagingTex_.Get(), 0);
+    captureCtx_->Unmap(captureStagingTex_[captureStagingReadIdx_].Get(), 0);
+    captureStagingReadIdx_ = -1;
     return true;
 }
 
@@ -910,12 +1130,11 @@ void LiquidGlassRenderer::RebuildUiOverlayTexture(const SharedState& s) {
 
     const bool isLightTheme = (s.cfg.theme == app::GlassTheme::Light);
     const bool isBlackInk   = ResolveEffectiveBlackInk(s);
-    const bool isDemo       = s.cfg.demoMode;
-    const bool connected    = isDemo || (s.battery.state == hp::ConnectionState::Connected);
-    const bool sleeping     = !isDemo && (s.battery.state == hp::ConnectionState::Sleeping);
-    const int  percent      = isDemo ? s.cfg.demoPercent : s.battery.percent;
-    const bool charging     = !isDemo && s.battery.charging;
-    const bool chargeFull   = !isDemo && (s.battery.chargeState == hp::ChargeState::Full);
+    const bool connected    = (s.battery.state == hp::ConnectionState::Connected);
+    const bool sleeping     = (s.battery.state == hp::ConnectionState::Sleeping);
+    const int  percent      = s.battery.percent;
+    const bool charging     = s.battery.charging;
+    const bool chargeFull   = (s.battery.chargeState == hp::ChargeState::Full);
     const float fillFrac    = (percent >= 0) ? std::clamp(static_cast<float>(percent) / 100.0f, 0.0f, 1.0f) : 0.0f;
     const float topRowH     = 26.0f;
 
@@ -941,22 +1160,19 @@ void LiquidGlassRenderer::RebuildUiOverlayTexture(const SharedState& s) {
         const UINT32 len = static_cast<UINT32>(wcslen(text));
         if (len == 0) return;
 
-        if (isBlackInk) {
-            brushHalo_->SetColor(D2D1::ColorF(haloR, haloG, haloB, 0.44f * alpha));
-            D2D1_RECT_F s1{rc.left, rc.top + 0.65f, rc.right, rc.bottom + 0.65f};
-            d2dCtx_->DrawTextW(text, len, fmt, s1, brushHalo_.Get());
-        } else if (isLightTheme) {
-            brushHalo_->SetColor(D2D1::ColorF(haloR, haloG, haloB, 0.36f * alpha));
-            D2D1_RECT_F s1{rc.left, rc.top + 0.85f, rc.right, rc.bottom + 0.85f};
-            D2D1_RECT_F s2{rc.left + 0.45f, rc.top + 0.45f, rc.right + 0.45f, rc.bottom + 0.45f};
-            d2dCtx_->DrawTextW(text, len, fmt, s1, brushHalo_.Get());
-            brushHalo_->SetColor(D2D1::ColorF(haloR, haloG, haloB, 0.18f * alpha));
-            d2dCtx_->DrawTextW(text, len, fmt, s2, brushHalo_.Get());
-        } else {
-            brushHalo_->SetColor(D2D1::ColorF(haloR, haloG, haloB, 0.44f * alpha));
-            D2D1_RECT_F s1{rc.left, rc.top + 0.80f, rc.right, rc.bottom + 0.80f};
-            d2dCtx_->DrawTextW(text, len, fmt, s1, brushHalo_.Get());
-        }
+        // Restrained 1px opposing soft halo/shadow for razor-sharp readability on mid-gray & split borders:
+        //   White ink -> soft dark shadow rgba(0, 0, 0, 0.38)
+        //   Black ink -> soft light glow  rgba(255, 255, 255, 0.45)
+        const float keyHaloA  = (isBlackInk ? 0.45f : 0.38f) * alpha;
+        const float rimHaloA  = (isBlackInk ? 0.18f : 0.15f) * alpha;
+
+        brushHalo_->SetColor(D2D1::ColorF(haloR, haloG, haloB, rimHaloA));
+        d2dCtx_->DrawTextW(text, len, fmt, D2D1::RectF(rc.left - 0.65f, rc.top, rc.right - 0.65f, rc.bottom), brushHalo_.Get());
+        d2dCtx_->DrawTextW(text, len, fmt, D2D1::RectF(rc.left + 0.65f, rc.top, rc.right + 0.65f, rc.bottom), brushHalo_.Get());
+        d2dCtx_->DrawTextW(text, len, fmt, D2D1::RectF(rc.left, rc.top - 0.65f, rc.right, rc.bottom - 0.65f), brushHalo_.Get());
+
+        brushHalo_->SetColor(D2D1::ColorF(haloR, haloG, haloB, keyHaloA));
+        d2dCtx_->DrawTextW(text, len, fmt, D2D1::RectF(rc.left, rc.top + 0.90f, rc.right, rc.bottom + 0.90f), brushHalo_.Get());
 
         brushPrimary_->SetColor(D2D1::ColorF(r, g, b, alpha));
         d2dCtx_->DrawTextW(text, len, fmt, rc, brushPrimary_.Get());
@@ -976,10 +1192,15 @@ void LiquidGlassRenderer::RebuildUiOverlayTexture(const SharedState& s) {
     const float batX      = 10.5f;
     const float batY      = (topRowH - batH) * 0.5f;
 
-    brushHalo_->SetColor(D2D1::ColorF(haloR, haloG, haloB, isBlackInk ? 0.36f : 0.34f));
+    // Soft 1px opposing halo behind battery shell & terminal nub for crisp contrast on mid-gray borders
+    brushHalo_->SetColor(D2D1::ColorF(haloR, haloG, haloB, isBlackInk ? 0.45f : 0.38f));
     d2dCtx_->DrawRoundedRectangle(
-        D2D1::RoundedRect(D2D1::RectF(batX, batY + 0.70f, batX + batW, batY + batH + 0.70f), 2.8f, 2.8f),
-        brushHalo_.Get(), 1.35f);
+        D2D1::RoundedRect(D2D1::RectF(batX, batY + 0.85f, batX + batW, batY + batH + 0.85f), 2.8f, 2.8f),
+        brushHalo_.Get(), 1.65f);
+    brushHalo_->SetColor(D2D1::ColorF(haloR, haloG, haloB, isBlackInk ? 0.24f : 0.20f));
+    d2dCtx_->DrawRoundedRectangle(
+        D2D1::RoundedRect(D2D1::RectF(batX, batY, batX + batW, batY + batH), 2.8f, 2.8f),
+        brushHalo_.Get(), 2.30f);
 
     const float pad       = 2.0f;
     const float maxInnerW = batW - pad * 2.0f;
@@ -994,6 +1215,12 @@ void LiquidGlassRenderer::RebuildUiOverlayTexture(const SharedState& s) {
         brushPrimary_.Get(), 1.25f);
 
     const float nubH = 4.4f;
+    brushHalo_->SetColor(D2D1::ColorF(haloR, haloG, haloB, isBlackInk ? 0.38f : 0.32f));
+    d2dCtx_->FillRoundedRectangle(
+        D2D1::RoundedRect(D2D1::RectF(batX + batW + 0.8f, batY + (batH - nubH) * 0.5f + 0.75f,
+                                      batX + batW + 3.0f, batY + (batH + nubH) * 0.5f + 0.75f),
+                          1.0f, 1.0f),
+        brushHalo_.Get());
     d2dCtx_->FillRoundedRectangle(
         D2D1::RoundedRect(D2D1::RectF(batX + batW + 1.0f, batY + (batH - nubH) * 0.5f,
                                       batX + batW + 2.8f, batY + (batH + nubH) * 0.5f),
@@ -1103,8 +1330,6 @@ void LiquidGlassRenderer::RebuildUiOverlayTexture(const SharedState& s) {
         if (charging) {
             statusText    = chargeFull ? L"2.4G 已充满" : L"2.4G 充电中";
             statusIsGreen = true;
-        } else if (isDemo) {
-            statusText = L"演示预览模式";
         } else if (s.battery.state == hp::ConnectionState::Connected) {
             statusText = L"2.4G 已连接";
         } else if (sleeping) {
@@ -1114,9 +1339,7 @@ void LiquidGlassRenderer::RebuildUiOverlayTexture(const SharedState& s) {
         }
 
         std::wstring syncText;
-        if (isDemo) {
-            syncText = L"HP Creator 930/935";
-        } else if (!s.battery.lastSyncClock.empty()) {
+        if (!s.battery.lastSyncClock.empty()) {
             syncText = L"同步于 " + Utf8ToWideLocal(s.battery.lastSyncClock);
         } else if (s.battery.state == hp::ConnectionState::Disconnected) {
             syncText = L"请插入 2.4G 接收器";
@@ -1211,7 +1434,15 @@ void LiquidGlassRenderer::RebuildUiOverlayTexture(const SharedState& s) {
 
 void LiquidGlassRenderer::RenderFrameGpu(const SharedState& s, bool hasBackdrop,
                                          UINT capW, UINT capH, float capOffX, float capOffY,
-                                         bool allowLumaSample) {
+                                         bool allowLumaSample,
+                                         ID3D11ShaderResourceView* sharpOverride,
+                                         ID3D11ShaderResourceView* blurOverride,
+                                         bool skipBlurPasses) {
+    // Wait on DXGI frame-latency waitable object (max latency = 1) to eliminate frame queueing lag!
+    if (frameLatencyWaitable_) {
+        WaitForSingleObject(frameLatencyWaitable_, 16);
+    }
+
     // Rebuild cached GPU UI texture ONLY if UI content changed (never during drag!)
     if (!uiCacheValid_) {
         RebuildUiOverlayTexture(s);
@@ -1221,13 +1452,16 @@ void LiquidGlassRenderer::RenderFrameGpu(const SharedState& s, bool hasBackdrop,
     const bool  liquidMode = (s.cfg.renderMode == app::RenderMode::LiquidGlass);
     const bool  isLight    = (s.cfg.theme == app::GlassTheme::Light);
 
+    ID3D11ShaderResourceView* activeSharpSrv = sharpOverride ? sharpOverride : bgSrv_.Get();
+    ID3D11ShaderResourceView* activeBlurSrv  = blurOverride ? blurOverride : blurFullSrv_.Get();
+
     renderCtx_->IASetInputLayout(nullptr);
     renderCtx_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     renderCtx_->VSSetShader(vsFullscreen_.Get(), nullptr, 0);
     ID3D11SamplerState* samps[] = {linearClampSampler_.Get()};
     renderCtx_->PSSetSamplers(0, 1, samps);
 
-    if (liquidMode && hasBackdrop && bgSrv_ && blurHalfRtv_ && blurFullRtv_) {
+    if (!skipBlurPasses && liquidMode && hasBackdrop && activeSharpSrv && blurHalfRtv_ && blurFullRtv_) {
         const UINT halfW = std::max<UINT>(8, capW / 2);
         const UINT halfH = std::max<UINT>(8, capH / 2);
 
@@ -1243,7 +1477,7 @@ void LiquidGlassRenderer::RenderFrameGpu(const SharedState& s, bool hasBackdrop,
             renderCtx_->RSSetViewports(1, &vp);
             ID3D11RenderTargetView* rtvs[] = {blurHalfRtv_.Get()};
             renderCtx_->OMSetRenderTargets(1, rtvs, nullptr);
-            ID3D11ShaderResourceView* srvs[] = {bgSrv_.Get()};
+            ID3D11ShaderResourceView* srvs[] = {activeSharpSrv};
             renderCtx_->PSSetShaderResources(0, 1, srvs);
             ID3D11Buffer* cbs[] = {cbBlur_.Get()};
             renderCtx_->PSSetConstantBuffers(0, 1, cbs);
@@ -1293,7 +1527,7 @@ void LiquidGlassRenderer::RenderFrameGpu(const SharedState& s, bool hasBackdrop,
         gc.dpiScale     = dpiScale;
         gc.refractStr   = s.cfg.refractionStrength;
         gc.blurMix      = std::clamp(0.35f + 0.35f * s.cfg.blurStrength, 0.15f, 0.90f);
-        gc.hasBackdrop  = (liquidMode && hasBackdrop) ? 1.0f : 0.0f;
+        gc.hasBackdrop  = (liquidMode && hasBackdrop && activeSharpSrv) ? 1.0f : 0.0f;
         gc.themeMode    = isLight ? 1.0f : 0.0f;
         gc.cornerDip    = 13.5f;
         gc.expandProg   = s.expandProgress;
@@ -1304,8 +1538,8 @@ void LiquidGlassRenderer::RenderFrameGpu(const SharedState& s, bool hasBackdrop,
         renderCtx_->PSSetConstantBuffers(0, 1, cbs);
 
         ID3D11ShaderResourceView* srvs[3] = {
-            liquidMode ? bgSrv_.Get() : nullptr,
-            liquidMode ? blurFullSrv_.Get() : nullptr,
+            liquidMode ? activeSharpSrv : nullptr,
+            liquidMode ? activeBlurSrv : nullptr,
             uiOverlaySrv_.Get()
         };
         renderCtx_->PSSetShaderResources(0, 3, srvs);
@@ -1317,17 +1551,17 @@ void LiquidGlassRenderer::RenderFrameGpu(const SharedState& s, bool hasBackdrop,
         renderCtx_->OMSetRenderTargets(0, nullptr, nullptr);
     }
 
-    // Pass 4 (Optional, <= 4Hz throttled): GPU 1x1 Backdrop Average RGB for Auto-Ink
+    // Pass 4 (Optional, ~55ms throttled): GPU 1x1 Core-65% WCAG Linear Average via Ping-Pong Staging
     if (allowLumaSample && s.cfg.inkColor == app::InkColor::Auto &&
-        liquidMode && hasBackdrop && blurFullSrv_ && psAvgLuma_ && lumaRtv_ && lumaStagingTex_ &&
-        !lumaCopyPending_) {
+        liquidMode && hasBackdrop && activeBlurSrv && psAvgLuma_ && lumaRtv_ &&
+        lumaStagingTex_[lumaWriteIdx_] && lumaPendingIdx_ < 0) {
         const ULONGLONG now = GetTickCount64();
-        if (!autoInkInitialized_ || (now - lastLumaSampleTick_) >= 250ULL) {
+        if (!autoInkInitialized_ || (now - lastLumaSampleTick_) >= 55ULL) {
             D3D11_VIEWPORT vp1{0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f};
             renderCtx_->RSSetViewports(1, &vp1);
             ID3D11RenderTargetView* lumaRtvs[] = {lumaRtv_.Get()};
             renderCtx_->OMSetRenderTargets(1, lumaRtvs, nullptr);
-            ID3D11ShaderResourceView* lumaSrvs[2] = {nullptr, blurFullSrv_.Get()};
+            ID3D11ShaderResourceView* lumaSrvs[2] = {nullptr, activeBlurSrv};
             renderCtx_->PSSetShaderResources(0, 2, lumaSrvs);
             ID3D11Buffer* cbs[] = {cbGlass_.Get()};
             renderCtx_->PSSetConstantBuffers(0, 1, cbs);
@@ -1338,22 +1572,29 @@ void LiquidGlassRenderer::RenderFrameGpu(const SharedState& s, bool hasBackdrop,
             renderCtx_->PSSetShaderResources(0, 2, nullSrvs2);
             renderCtx_->OMSetRenderTargets(0, nullptr, nullptr);
 
-            renderCtx_->CopyResource(lumaStagingTex_.Get(), lumaRtTex_.Get());
-            lumaCopyPending_    = true;
+            // Copy to inactive ping-pong staging slot; read back asynchronously via DO_NOT_WAIT on a later tick
+            renderCtx_->CopyResource(lumaStagingTex_[lumaWriteIdx_].Get(), lumaRtTex_.Get());
+            lumaPendingIdx_     = lumaWriteIdx_;
+            lumaWriteIdx_       ^= 1;
             lastLumaSampleTick_ = now;
         }
     }
 
+    // Zero-double-VSync submit: Present(0, 0) + immediate DirectComposition Commit!
     swapChain_->Present(0, 0);
+    if (dcompDevice_) {
+        dcompDevice_->Commit();
+    }
 }
 
 void LiquidGlassRenderer::WorkerLoop() {
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    // Boost render thread via MMCSS "Window Manager" (+ ABOVE_NORMAL fallback) for instant wakeup!
+    DWORD  mmTaskIdx = 0;
+    HANDLE mmHandle  = AvSetMmThreadCharacteristicsW(L"Window Manager", &mmTaskIdx);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 
     bool      trimmedAfterStartup = false;
-    ULONGLONG lastTrimTick        = GetTickCount64();
     ULONGLONG lastMotionTick      = GetTickCount64();
-    ULONGLONG lastDragFrameTick   = 0;
 
     auto trimIdleMemory = [&]() {
         ComPtr<IDXGIDevice3> dxgi3;
@@ -1367,7 +1608,6 @@ void LiquidGlassRenderer::WorkerLoop() {
             }
         }
         SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
-        lastTrimTick        = GetTickCount64();
         trimmedAfterStartup = true;
     };
 
@@ -1394,6 +1634,7 @@ void LiquidGlassRenderer::WorkerLoop() {
 
         if (s.displayChanged) {
             ReleaseDuplication();
+            ReleaseDragBackdropCache();
             ddaUnsupportedOnMonitor_ = false;
             lastDdaRetryTick_        = 0;
         }
@@ -1402,6 +1643,7 @@ void LiquidGlassRenderer::WorkerLoop() {
         if (!s.visible) {
             ReleaseDuplication();
             ReleaseReusableDib();
+            ReleaseDragBackdropCache();
             WaitForSingleObject(wakeEvent_, INFINITE);
             continue;
         }
@@ -1418,8 +1660,9 @@ void LiquidGlassRenderer::WorkerLoop() {
         if (s.cfg.renderMode == app::RenderMode::MinimalFrost) {
             ReleaseDuplication();
             ReleaseReusableDib();
-            hasBackdrop_     = false;
-            lumaCopyPending_ = false;
+            ReleaseDragBackdropCache();
+            hasBackdrop_    = false;
+            lumaPendingIdx_ = -1;
             if (!uiCacheValid_ || s.dirtyGeom || s.dirtyConfig) {
                 RenderFrameGpu(s, false, winW, winH, 0.0f, 0.0f, false);
                 trimIdleMemory();
@@ -1457,30 +1700,41 @@ void LiquidGlassRenderer::WorkerLoop() {
         const float capOffY = static_cast<float>(s.windowRect.top - capRect.top);
 
         // Harvest any pending non-blocking 1x1 GPU luminance readback (0ms GPU stall!)
-        TryHarvestGpuLumaSample(s);
+        const bool lumaFlipped = TryHarvestGpuLumaSample(s);
 
         // =====================================================================
-        // FAST DRAG PATH: Strictly 60Hz paced, 0 D2D CPU redraws, 0 memcmp!
+        // ZERO-LAG DRAG PATH: Cached full-monitor GPU backdrop + instant UV shift!
+        // ZERO Sleep, ZERO BitBlt per move, ZERO Kawase blur, ZERO D2D redraw!
         // =====================================================================
         if (s.isDragging) {
-            const ULONGLONG now     = GetTickCount64();
-            const ULONGLONG elapsed = now - lastDragFrameTick;
-            if (elapsed < 16ULL) {
-                Sleep(static_cast<DWORD>(16ULL - elapsed));
-                continue; // Re-snapshot latest coalesced windowRect after 16ms frame pace!
-            }
-            lastDragFrameTick = GetTickCount64();
-
-            if (CaptureRegionalDiff(capRect, capW, capH, true, /*skipDiffCopy=*/true) >= 0) {
+            if (EnsureDragBackdropCache(hMon, monBounds, s.cfg.blurStrength)) {
                 hasBackdrop_ = true;
+                const float dOffX = static_cast<float>(s.windowRect.left - dragCacheRect_.left);
+                const float dOffY = static_cast<float>(s.windowRect.top - dragCacheRect_.top);
+                RenderFrameGpu(s, true, dragCacheW_, dragCacheH_, dOffX, dOffY,
+                               /*allowLumaSample=*/true,
+                               dragBgSrv_.Get(), dragBlurSrv_.Get(), /*skipBlurPasses=*/true);
+            } else {
+                if (CaptureRegionalDiff(capRect, capW, capH, true, /*skipDiffCopy=*/true) >= 0) {
+                    hasBackdrop_ = true;
+                }
+                RenderFrameGpu(s, hasBackdrop_, capW, capH, capOffX, capOffY, /*allowLumaSample=*/true);
             }
-            RenderFrameGpu(s, hasBackdrop_, capW, capH, capOffX, capOffY, /*allowLumaSample=*/true);
-            lastMotionTick = lastDragFrameTick;
+            lastMotionTick = GetTickCount64();
+            // Instant wakeup (<0.05ms) on next WM_MOUSEMOVE; zero busy-spin if mouse pauses mid-drag!
+            WaitForSingleObject(wakeEvent_, 16);
             continue;
         }
 
+        // Just finished dragging -> immediately free drag VRAM cache & reclaim working set (< 5MB RAM!)
+        if (dragCacheValid_) {
+            ReleaseDragBackdropCache();
+            s.dirtyGeom         = true;
+            trimmedAfterStartup = false;
+        }
+
         // Initial T=0 backdrop or immediate UI/config/expand/auto-ink redraw
-        if (!uiCacheValid_ || s.dirtyConfig || s.dirtyGeom) {
+        if (!uiCacheValid_ || s.dirtyConfig || s.dirtyGeom || lumaFlipped) {
             if (s.dirtyGeom || !hasBackdrop_) {
                 if (CaptureRegionalDiff(capRect, capW, capH, !hasBackdrop_, /*skipDiffCopy=*/false) >= 0) {
                     hasBackdrop_ = true;
@@ -1491,19 +1745,25 @@ void LiquidGlassRenderer::WorkerLoop() {
             if (!trimmedAfterStartup) {
                 trimIdleMemory();
             }
+            if (lumaFlipped && !ddaReady) {
+                WaitForSingleObject(wakeEvent_, 32);
+                continue;
+            }
         }
 
         // =====================================================================
-        // PATH A: Hardware DXGI Desktop Duplication (DirtyRects + MoveRects)
+        // PATH A: Hardware DXGI Desktop Duplication (Zero-Throttle Full Speed!)
         // =====================================================================
         if (ddaReady && duplication_) {
+            EnsureCaptureTextures(capW, capH);
+
             DXGI_OUTDUPL_FRAME_INFO frameInfo{};
             ComPtr<IDXGIResource>   desktopRes;
-            const UINT              acqTimeout = lumaCopyPending_ ? 25U : 250U;
+            const UINT              acqTimeout = (lumaPendingIdx_ >= 0) ? 16U : 250U;
             HRESULT hr = duplication_->AcquireNextFrame(acqTimeout, &frameInfo, &desktopRes);
 
             if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
-                if (!trimmedAfterStartup || (GetTickCount64() - lastTrimTick) > 60000ULL) {
+                if (!trimmedAfterStartup) {
                     trimIdleMemory();
                 }
                 continue;
@@ -1515,7 +1775,7 @@ void LiquidGlassRenderer::WorkerLoop() {
             }
 
             if (FAILED(hr)) {
-                WaitForSingleObject(wakeEvent_, 150);
+                WaitForSingleObject(wakeEvent_, 100);
                 continue;
             }
 
@@ -1569,16 +1829,25 @@ void LiquidGlassRenderer::WorkerLoop() {
                 intersectsPill = true;
             }
 
-            bool copied = false;
+            // ONLY perform GPU CopySubresourceRegion while holding the DDA frame lock!
+            int  copyKind = 0;
+            UINT copyW    = capW;
+            UINT copyH    = capH;
             if (intersectsPill && desktopRes) {
                 ComPtr<ID3D11Texture2D> desktopTex;
                 if (SUCCEEDED(desktopRes.As(&desktopTex))) {
-                    copied = CopyDesktopRegionToBgTex(desktopTex.Get(), capInOutput, capW, capH);
+                    copyKind = CopyDesktopRegionFastInLock(desktopTex.Get(), capInOutput, capW, capH, copyW, copyH);
                 }
             }
 
+            // IMMEDIATELY release DWM desktop frame lock BEFORE any Map, Shader, Present, or Commit!
             desktopRes.Reset();
             duplication_->ReleaseFrame();
+
+            bool copied = (copyKind == 1);
+            if (copyKind == 2) {
+                copied = UploadCrossAdapterStagingAfterUnlock(copyW, copyH);
+            }
 
             if (copied) {
                 hasBackdrop_ = true;
@@ -1594,12 +1863,20 @@ void LiquidGlassRenderer::WorkerLoop() {
                     RenderFrameGpu(latest, true, capW, capH, capOffX, capOffY, /*allowLumaSample=*/true);
                 }
             }
+            // Zero artificial Sleep: immediately loop back to AcquireNextFrame (DWM-paced!)
             continue;
         }
 
         // =====================================================================
-        // PATH B: Zero-Idle Regional Diff Real-Time Watch (Optimus DDA Fallback)
+        // PATH B: Full-Refresh DWM-Aligned Regional Diff (Optimus DDA Fallback)
+        // Active motion: DwmFlush()-locked native refresh rate (zero 66ms lag!)
+        // Static desktop: skips GPU completely (0% GPU!) with crisp 45ms wake!
         // =====================================================================
+        if (lumaPendingIdx_ >= 0) {
+            WaitForSingleObject(wakeEvent_, 10);
+            continue;
+        }
+
         int             diffRes = CaptureRegionalDiff(capRect, capW, capH, !hasBackdrop_, /*skipDiffCopy=*/false);
         const ULONGLONG now     = GetTickCount64();
 
@@ -1618,22 +1895,26 @@ void LiquidGlassRenderer::WorkerLoop() {
             if (latest.visible && latest.cfg.renderMode == app::RenderMode::LiquidGlass) {
                 RenderFrameGpu(latest, true, capW, capH, capOffX, capOffY, /*allowLumaSample=*/true);
             }
-            WaitForSingleObject(wakeEvent_, 16);
+            // Sync directly to DWM's very next composition frame (zero artificial FPS cap, zero beat lag!)
+            if (FAILED(DwmFlush())) {
+                WaitForSingleObject(wakeEvent_, 8);
+            }
         } else {
             const ULONGLONG idleMs = now - lastMotionTick;
-            DWORD           waitMs = 16;
-            if (lumaCopyPending_) {
-                waitMs = 20; // Harvest pending 1x1 GPU luminance copy promptly, then return to 0% idle!
-            } else if (idleMs > 1200) {
-                waitMs = 110;
-                if (!trimmedAfterStartup || (now - lastTrimTick) > 60000ULL) {
+            DWORD           waitMs = 12;
+            if (idleMs > 900) {
+                waitMs = 45; // Responsive <=45ms scroll start, 0% GPU on static desktop!
+                if (!trimmedAfterStartup) {
                     trimIdleMemory();
                 }
-            } else if (idleMs > 400) {
-                waitMs = 45;
             }
             WaitForSingleObject(wakeEvent_, waitMs);
         }
+    }
+
+    ReleaseDragBackdropCache();
+    if (mmHandle) {
+        AvRevertMmThreadCharacteristics(mmHandle);
     }
 }
 

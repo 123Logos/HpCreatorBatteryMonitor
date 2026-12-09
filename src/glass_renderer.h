@@ -85,9 +85,18 @@ private:
     // Returns: 1 = pixels changed & uploaded to bgTex_, 0 = identical (0% GPU!), -1 = capture failed
     int  CaptureRegionalDiff(const RECT& capRect, UINT capW, UINT capH, bool forceUpload, bool skipDiffCopy);
 
-    bool CopyDesktopRegionToBgTex(ID3D11Texture2D* desktopTex, const RECT& srcRectInOutput, UINT capW, UINT capH);
+    // Zero-lag drag backdrop cache (captured once at drag start, released on drag end -> <5MB idle RAM)
+    bool EnsureDragBackdropCache(HMONITOR hMon, const RECT& monBounds, float blurStrength);
+    void ReleaseDragBackdropCache();
 
-    // GPU 1x1 Backdrop Luminance Auto-Ink helpers (zero-stall async readback + hysteresis)
+    // Fast GPU-only copy while holding DXGI DDA frame lock (NEVER calls Map/Flush before ReleaseFrame!)
+    // Returns: 1 = copied directly to bgTex_ (same adapter), 2 = copied to cross-adapter staging (upload after ReleaseFrame), 0 = failed
+    int  CopyDesktopRegionFastInLock(ID3D11Texture2D* desktopTex, const RECT& srcRectInOutput,
+                                     UINT capW, UINT capH, UINT& outCopyW, UINT& outCopyH);
+    // Called strictly AFTER duplication_->ReleaseFrame() on cross-adapter systems (non-blocking Map)
+    bool UploadCrossAdapterStagingAfterUnlock(UINT copyW, UINT copyH);
+
+    // GPU 1x1 Backdrop Luminance Auto-Ink helpers (double-buffered ping-pong staging, strict DO_NOT_WAIT)
     bool EnsureLumaTargets();
     bool ResolveEffectiveBlackInk(const SharedState& s) const;
     bool TryHarvestGpuLumaSample(const SharedState& s);
@@ -97,7 +106,10 @@ private:
 
     // Pure GPU render pass (Zero Direct2D CPU work during drag & video playback!)
     void RenderFrameGpu(const SharedState& s, bool hasBackdrop, UINT capW, UINT capH,
-                        float capOffX, float capOffY, bool allowLumaSample);
+                        float capOffX, float capOffY, bool allowLumaSample,
+                        ID3D11ShaderResourceView* sharpOverride = nullptr,
+                        ID3D11ShaderResourceView* blurOverride = nullptr,
+                        bool skipBlurPasses = false);
 
     void WorkerLoop();
 
@@ -122,6 +134,8 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Device>           renderDevice_;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext>    renderCtx_;
     Microsoft::WRL::ComPtr<IDXGISwapChain1>        swapChain_;
+    Microsoft::WRL::ComPtr<IDXGISwapChain2>        swapChain2_;
+    HANDLE                                         frameLatencyWaitable_ = nullptr;
     Microsoft::WRL::ComPtr<ID3D11RenderTargetView> backBufferRtv_;
 
     // DirectComposition
@@ -181,12 +195,13 @@ private:
     Microsoft::WRL::ComPtr<ID3D11RenderTargetView>  blurFullRtv_;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> blurFullSrv_;
 
-    // GPU 1x1 Average Luminance Readback Targets (NVIDIA GPU -> 1x1 Staging, <= 4Hz throttled)
+    // GPU 1x1 Average Luminance Readback Targets (Double-Buffered Ping-Pong Staging, strict DO_NOT_WAIT)
     Microsoft::WRL::ComPtr<ID3D11Texture2D>         lumaRtTex_;
     Microsoft::WRL::ComPtr<ID3D11RenderTargetView>  lumaRtv_;
-    Microsoft::WRL::ComPtr<ID3D11Texture2D>         lumaStagingTex_;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D>         lumaStagingTex_[2];
+    int                                             lumaWriteIdx_       = 0;
+    int                                             lumaPendingIdx_     = -1;
     ULONGLONG                                       lastLumaSampleTick_ = 0;
-    bool                                            lumaCopyPending_    = false;
     bool                                            autoInkInitialized_ = false;
     bool                                            autoInkIsBlack_     = true;
     bool                                            resetAutoInkFlag_   = false;
@@ -197,7 +212,9 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Device>            captureDevice_;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext>     captureCtx_;
     Microsoft::WRL::ComPtr<IDXGIOutputDuplication>  duplication_;
-    Microsoft::WRL::ComPtr<ID3D11Texture2D>         captureStagingTex_;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D>         captureStagingTex_[2];
+    int                                             captureStagingWriteIdx_ = 0;
+    int                                             captureStagingReadIdx_  = -1;
     UINT                                            stagingW_ = 0;
     UINT                                            stagingH_ = 0;
     std::vector<uint8_t>                            moveMetaBuf_;
@@ -215,6 +232,18 @@ private:
     std::vector<uint8_t>                            prevDiffPixels_;
     RECT                                            lastDiffCapRect_{};
     bool                                            hasBackdrop_ = false;
+
+    // Zero-lag drag monitor backdrop cache (exists ONLY during active drag)
+    bool                                             dragCacheValid_ = false;
+    HMONITOR                                         dragCacheMon_   = nullptr;
+    RECT                                             dragCacheRect_{};
+    UINT                                             dragCacheW_     = 0;
+    UINT                                             dragCacheH_     = 0;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D>          dragBgTex_;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> dragBgSrv_;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D>          dragBlurTex_;
+    Microsoft::WRL::ComPtr<ID3D11RenderTargetView>   dragBlurRtv_;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> dragBlurSrv_;
 };
 
 } // namespace gfx

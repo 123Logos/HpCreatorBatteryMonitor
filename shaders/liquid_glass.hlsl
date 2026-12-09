@@ -263,20 +263,26 @@ float4 PS_MinimalFrost(VSOut i) : SV_Target {
     return CompositeUiOver(float4(saturate(baseCol) * alpha, outA), i.uv);
 }
 
-// GPU 1x1 Backdrop Average RGB Pass (v1.5: single-pixel NVIDIA GPU downsample over capsule area)
+// GPU 1x1 Core Text-Region WCAG Linear Average Pass (v1.7)
+// Samples strictly the central 65% text region (excluding distorted rim) and converts
+// each tap from sRGB -> linear light (C^2.2) before averaging so CPU computes exact WCAG L_lin.
 float4 PS_AvgBackdrop1x1(VSOut i) : SV_Target {
-    float2 uvMin  = gCaptureOffset / max(gCaptureSize, float2(1.0, 1.0));
-    float2 uvSpan = gWindowSize / max(gCaptureSize, float2(1.0, 1.0));
-    float3 sum    = 0.0;
+    float2 uvMin    = gCaptureOffset / max(gCaptureSize, float2(1.0, 1.0));
+    float2 uvSpan   = gWindowSize / max(gCaptureSize, float2(1.0, 1.0));
+    float2 coreMin  = uvMin + uvSpan * 0.175;
+    float2 coreSpan = uvSpan * 0.65;
+
+    float3 linSum = 0.0;
     [unroll]
     for (int y = 0; y < 4; ++y) {
         float fy = (float(y) + 0.5) * 0.25;
         [unroll]
         for (int x = 0; x < 4; ++x) {
-            float fx = (float(x) + 0.5) * 0.25;
-            float2 uv = saturate(uvMin + uvSpan * float2(fx, fy));
-            sum += gBlurBg.Sample(gLinearClamp, uv).rgb;
+            float fx    = (float(x) + 0.5) * 0.25;
+            float2 uv   = saturate(coreMin + coreSpan * float2(fx, fy));
+            float3 srgb = saturate(gBlurBg.Sample(gLinearClamp, uv).rgb);
+            linSum     += pow(max(srgb, 1e-5), 2.2);
         }
     }
-    return float4(saturate(sum * 0.0625), 1.0);
+    return float4(saturate(linSum * 0.0625), 1.0);
 }
